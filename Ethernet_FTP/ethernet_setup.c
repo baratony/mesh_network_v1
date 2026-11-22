@@ -54,11 +54,11 @@ static void wizchip_write_burst(uint8_t *buf, uint16_t len)
     spi_write_blocking(w5500_config.spi, buf, len);
 }
 
-void init_w5500(const ethernet_w5500_config_t *config)
+bool init_w5500(const ethernet_w5500_config_t *config)
 {
     if (config == NULL || config->spi == NULL) {
         printf("Invalid W5500 configuration\n");
-        return;
+        return false;
     }
 
     w5500_config = *config;
@@ -96,7 +96,7 @@ void init_w5500(const ethernet_w5500_config_t *config)
 
     wiz_NetInfo netinfo = {
         .mac = {0x00, 0x08, 0xDC, 0x11, 0x22, 0x33},
-        .ip = {192, 168, 12, 201},
+        .ip = {192, 168, 12, 200},
         .sn = {255, 255, 255, 0},
         .gw = {192, 168, 12, 1},
         .dns = {8, 8, 8, 8},
@@ -108,6 +108,7 @@ void init_w5500(const ethernet_w5500_config_t *config)
 
     /* http_server_init() is not called here: it belongs to the site server and
      * main() opens it explicitly, after the network configuration is done. */
+    return true;
 }
 
 /* --------------------------------------------------------------------------

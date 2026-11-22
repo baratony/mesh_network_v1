@@ -450,8 +450,9 @@ footer {
 
     <nav>
         <button onclick="showFolder('inbox')">Home</button>
-        <button onclick="loadMessages()">Refresh</button>
+        <button onclick="refreshSiteData()">Refresh</button>
         <button onclick="openCompose()">Compose</button>
+        <span id="siteRefreshStatus" role="status" aria-live="polite"></span>
     </nav>
 </header>
 
@@ -523,11 +524,11 @@ footer {
 
             <label for="recipient">To whom it may concern:</label>
             <input id="recipient" type="text" maxlength="100"
-                   placeholder="Recipient's username"
+                   placeholder="Recipient's 8-digit node address"
                    autocomplete="off">
 
             <label for="composeMessage">Your letter:</label>
-            <textarea id="composeMessage" maxlength="5000"
+            <textarea id="composeMessage" maxlength="1000"
                       placeholder="Write your message..."></textarea>
 
             <div class="compose-actions">
@@ -545,19 +546,8 @@ let messages = [];
 let selectedMessage = null;
 let currentFolder = "inbox";
 
-/* Ask the node to do something. Every button on this page ends up here: the
- * path becomes a call to a C function in mesh_network_v1.c (see
- * Website/site_actions.h). Nothing is expected back, so a failed request must
- * not break the page. */
-function askNode(url) {
-    fetch(url).catch(function () {});
-}
-
 async function loadMessages() {
     const list = document.getElementById("emailList");
-
-    /* Tell the node we refreshed, so it can reload its own letter store. */
-    askNode("/action/post_refresh");
 
     list.innerHTML =
         '<div class="empty-inbox">Fetching the letters...</div>';
@@ -618,6 +608,45 @@ async function loadMessages() {
         document.getElementById("messageCount").textContent = "Error";
 
         showEmptyViewer();
+    }
+}
+
+async function refreshSiteData() {
+    const status = document.getElementById("siteRefreshStatus");
+    const refreshButton = document.querySelector("nav button:nth-child(2)");
+    refreshButton.disabled = true;
+    status.textContent = "Refreshing site data...";
+
+    try {
+        const request = await fetch("/action/site_snapshot_refresh", {
+            cache: "no-store"
+        });
+        if (!request.ok) {
+            throw new Error("Refresh request failed (HTTP " + request.status + ").");
+        }
+
+        for (let attempt = 0; attempt < 60; ++attempt) {
+            await new Promise(resolve => setTimeout(resolve, 1000));
+            const response = await fetch("/action/site_snapshot_status", {
+                cache: "no-store"
+            });
+            if (!response.ok) {
+                throw new Error("Could not check refresh status.");
+            }
+
+            const refreshState = (await response.text()).trim();
+            if (refreshState === "complete") {
+                await loadMessages();
+                status.textContent = "Site data refreshed.";
+                return;
+            }
+        }
+
+        throw new Error("Site data refresh timed out.");
+    } catch (error) {
+        status.textContent = error.message;
+    } finally {
+        refreshButton.disabled = false;
     }
 }
 
@@ -728,8 +757,6 @@ function showEmptyViewer() {
 }
 
 function showFolder(folder) {
-    askNode("/action/post_folder?folder=" + encodeURIComponent(folder));
-
     currentFolder = folder;
     renderInbox();
 
@@ -739,8 +766,6 @@ function showFolder(folder) {
 }
 
 function openCompose() {
-    askNode("/action/compose_open");
-
     document.getElementById("composeWindow")
         .classList.remove("compose-collapsed");
 
@@ -748,15 +773,13 @@ function openCompose() {
 }
 
 function toggleCompose() {
-    askNode("/action/compose_toggle");
-
     document.getElementById("composeWindow")
         .classList.toggle("compose-collapsed");
 }
 
 document.getElementById("composeForm").addEventListener(
     "submit",
-    function(event) {
+    async function(event) {
         event.preventDefault();
 
         const recipient = document.getElementById("recipient").value.trim();
@@ -770,13 +793,32 @@ document.getElementById("composeForm").addEventListener(
         /* The addressee goes in the query, the letter itself as the POST body:
          * a letter may be far longer than a URL. site_action_post_send() gets
          * both. */
-        fetch("/action/post_send?recipient=" + encodeURIComponent(recipient), {
-            method: "POST",
-            body: letter
-        }).catch(function () {});
+        const hint = document.querySelector(".compose-hint");
+        const sendButton = document.querySelector("#composeForm button[type=submit]");
+        sendButton.disabled = true;
+        hint.textContent = "Queueing letter...";
 
-        document.querySelector(".compose-hint").textContent =
-            "Dispatched to the node";
+        try {
+            const response = await fetch(
+                "/action/post_send?recipient=" + encodeURIComponent(recipient),
+                {
+                    method: "POST",
+                    cache: "no-store",
+                    body: letter
+                }
+            );
+            const result = await response.text();
+            if (!response.ok) {
+                throw new Error(result || "HTTP " + response.status);
+            }
+
+            hint.textContent = "Letter queued; the node will attempt delivery.";
+            textarea.value = "";
+        } catch (error) {
+            hint.textContent = "Could not queue letter: " + error.message;
+        } finally {
+            sendButton.disabled = false;
+        }
     }
 );
 

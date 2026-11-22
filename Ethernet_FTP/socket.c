@@ -684,11 +684,11 @@ int32_t recv(uint8_t sn, uint8_t * buf, uint16_t len) { //lihan
                 return SOCK_BUSY;
             }
 #else
-            if (sock_io_mode & (1 << sn)) {
-                return SOCK_BUSY;
-            }
             if (recvsize != 0) {
                 break;
+            }
+            if (sock_io_mode & (1 << sn)) {
+                return SOCK_BUSY;
             }
 #endif
         };
@@ -1470,4 +1470,3 @@ int16_t peeksockmsg(uint8_t sn, uint8_t* submsg, uint16_t subsize) {
 
 
 #endif
-

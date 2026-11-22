@@ -30,26 +30,41 @@
 
 #include "pico/stdlib.h"
 
+#define FTP_REPLY_TIMEOUT_MS       5000u
+#define FTP_DATA_IDLE_TIMEOUT_MS  10000u
+#define FTP_SEND_IDLE_TIMEOUT_MS  10000u
+#define FTP_SESSION_RETRIES          3u
+
+static bool ftp_session_authenticated;
 
 /* --- the three primitives everything else is built from ------------------ */
 
-/* Write exactly len bytes, coping with the socket API's short writes.
- * A return of 0 means 'nothing accepted yet', so we wait rather than fail:
- * on a Pico the W5500 send path can legitimately stall. */
+/* Write exactly len bytes, coping with short writes while bounding the time
+* spent without progress so a stalled FTP transfer cannot hold the W5500
+* lock forever. */
 static int ftp_socket_send_all(int sock, const uint8_t *data, size_t len)
 {
     size_t sent = 0;
+   absolute_time_t idle_deadline =
+       make_timeout_time_ms(FTP_SEND_IDLE_TIMEOUT_MS);
 
-    /* Loop until the whole buffer has gone out. Each iteration advances the
-     * cursor by however many bytes the socket actually accepted. */
+   /* Loop until the whole buffer has gone out. Each iteration advances the
+    * cursor by however many bytes the socket actually accepted. */
     while (sent < len) {
         int written = send(sock, (uint8_t *)(data + sent), len - sent);
         if (written > 0) {
             sent += (size_t)written;
+            idle_deadline = make_timeout_time_ms(FTP_SEND_IDLE_TIMEOUT_MS);
             continue;
         }
 
         if (written == 0) {
+            if (time_reached(idle_deadline)) {
+                printf("[FTP] send stalled with %u of %u bytes remaining\n",
+                       (unsigned)(len - sent),
+                       (unsigned)len);
+                return -1;
+            }
             sleep_ms(5);
             continue;
         }
@@ -63,11 +78,11 @@ static int ftp_socket_send_all(int sock, const uint8_t *data, size_t len)
 /* FTP's wire protocol is text with CRLF terminators, so every command is
  * 'body' + CRLF. The CRLF is sent separately so the caller never has to
  * embed it in the string. */
-static void ftp_send_cmd(int sock, const char *cmd)
+static bool ftp_send_cmd(int sock, const char *cmd)
 {
     size_t len = strlen(cmd);
-    ftp_socket_send_all(sock, (const uint8_t *)cmd, len);
-    ftp_socket_send_all(sock, (const uint8_t *)"\r\n", 2);
+    return ftp_socket_send_all(sock, (const uint8_t *)cmd, len) == 0 &&
+           ftp_socket_send_all(sock, (const uint8_t *)"\r\n", 2) == 0;
 }
                                                                                                                                        
 
@@ -84,7 +99,7 @@ static int ftp_read_reply(int sock, char *out, int maxlen, uint8_t debug)
 {
     /* A hard deadline: a dead server must not stall the mesh forever, and
      * every caller of this runs on Core 1's receive loop. */
-    absolute_time_t deadline = make_timeout_time_ms(2500);
+    absolute_time_t deadline = make_timeout_time_ms(FTP_REPLY_TIMEOUT_MS);
     int final_code = -1;
 
     while (true) {
@@ -182,20 +197,36 @@ bool ftp_connect(ftp_client_t *ftp)
     uint8_t ip[4];
     char buf[256];
 
+    ftp_session_authenticated = false;
+    if (ftp == NULL)
+        return false;
+
     /* The address is stored as dotted text in the struct, but the socket API
      * wants four bytes, so parse it here. */
-    sscanf(ftp->server_ip, "%hhu.%hhu.%hhu.%hhu",
-           &ip[0], &ip[1], &ip[2], &ip[3]);
+    if (sscanf(ftp->server_ip, "%hhu.%hhu.%hhu.%hhu",
+               &ip[0], &ip[1], &ip[2], &ip[3]) != 4)
+        return false;
 
     /* Prepare the control socket as a TCP peer. */
     socket(FTP_CTRL_SOCKET, Sn_MR_TCP, 5000, 0);
 
     if(connect(FTP_CTRL_SOCKET, ip, ftp->port) != SOCK_OK)
+    {
+        close(FTP_CTRL_SOCKET);
         return false;
+    }
 
-    /* Drain whatever greeting came back; the return value is ignored because
-     * a raw TCP connect has no status to check. */
-    ftp_read_reply(FTP_CTRL_SOCKET, buf, sizeof(buf), ftp->debug);
+    int greeting_code = ftp_read_reply(FTP_CTRL_SOCKET, buf, sizeof(buf), ftp->debug);
+    if (greeting_code == 120)
+        greeting_code = ftp_read_reply(FTP_CTRL_SOCKET, buf, sizeof(buf), ftp->debug);
+
+    if (greeting_code != 220)
+    {
+        if (ftp->debug)
+            printf("[FTP] Server greeting failed (reply code %d)\n", greeting_code);
+        close(FTP_CTRL_SOCKET);
+        return false;
+    }
 
     return true;
 }
@@ -206,23 +237,71 @@ bool ftp_login(ftp_client_t *ftp)
 {
     char buf[256];
 
+    ftp_session_authenticated = false;
+    if (ftp == NULL)
+        return false;
+
     // USER
     sprintf(buf, "USER %s", ftp->username);
-    ftp_send_cmd(FTP_CTRL_SOCKET, buf);
+    if (!ftp_send_cmd(FTP_CTRL_SOCKET, buf))
+        return false;
 
     int code = ftp_read_reply(FTP_CTRL_SOCKET, buf, 256, ftp->debug);
     if (code == 230)
+    {
+        ftp_session_authenticated = true;
         return true;
+    }
     if (code != 331)
+    {
+        if (ftp->debug)
+            printf("[FTP] USER was rejected (reply code %d)\n", code);
         return false;
+    }
 
     // PASS
     sprintf(buf, "PASS %s", ftp->password);
-    ftp_send_cmd(FTP_CTRL_SOCKET, buf);
+    if (!ftp_send_cmd(FTP_CTRL_SOCKET, buf))
+        return false;
 
     code = ftp_read_reply(FTP_CTRL_SOCKET, buf, 256, ftp->debug);
 
-    return (code == 230);
+    ftp_session_authenticated = code == 230;
+    if (!ftp_session_authenticated && ftp->debug)
+        printf("[FTP] PASS was rejected (reply code %d)\n", code);
+    return ftp_session_authenticated;
+}
+
+/* A failed RETR may leave a late completion reply on the control socket. Drop
+ * both sockets and establish a fresh authenticated session so later ledger
+ * operations do not consume that stale reply as the response to a new command. */
+static bool ftp_restart_session(ftp_client_t *ftp)
+{
+    if (ftp == NULL)
+        return false;
+
+    ftp_session_authenticated = false;
+    close(FTP_DATA_SOCKET);
+    close(FTP_CTRL_SOCKET);
+
+    for (unsigned int attempt = 0; attempt < FTP_SESSION_RETRIES; ++attempt)
+    {
+        if (attempt > 0)
+            sleep_ms(250);
+
+        if (ftp_connect(ftp) && ftp_login(ftp))
+        {
+            if (ftp->debug)
+                printf("[FTP] Control session restored\n");
+            return true;
+        }
+
+        close(FTP_CTRL_SOCKET);
+    }
+
+    if (ftp->debug)
+        printf("[FTP] Could not restore the authenticated control session\n");
+    return false;
 }
 
 
@@ -285,36 +364,78 @@ static int ftp_enter_pasv(ftp_client_t *ftp, uint8_t *ip, uint16_t *port)
 {
     char buf[256];
     uint8_t server_ip[4];
-    int code;
+
+    if (!ftp_session_authenticated && !ftp_restart_session(ftp))
+        return -1;
 
     /* Kept aside so the EPSV branch, which does not send an address, can
      * reuse the control connection's. */
-    sscanf(ftp->server_ip, "%hhu.%hhu.%hhu.%hhu",
-           &server_ip[0], &server_ip[1], &server_ip[2], &server_ip[3]);
+    if (sscanf(ftp->server_ip, "%hhu.%hhu.%hhu.%hhu",
+               &server_ip[0], &server_ip[1], &server_ip[2], &server_ip[3]) != 4)
+        return -1;
 
-    ftp_send_cmd(FTP_CTRL_SOCKET, "PASV");
-    code = ftp_read_reply(FTP_CTRL_SOCKET, buf, sizeof(buf), ftp->debug);
-    if (code == 227 && ftp_extract_pasv(buf, ip, port) == 0) {
-        if (ftp->debug) {
-            printf("[FTP] PASV -> %u.%u.%u.%u:%u\n", ip[0], ip[1], ip[2], ip[3], *port);
+    for (unsigned int attempt = 0; attempt < 2; ++attempt)
+    {
+        int code = ftp_send_cmd(FTP_CTRL_SOCKET, "PASV")
+                       ? ftp_read_reply(FTP_CTRL_SOCKET,
+                                        buf,
+                                        sizeof(buf),
+                                        ftp->debug)
+                       : -1;
+
+        if (code == 227 && ftp_extract_pasv(buf, ip, port) == 0)
+        {
+            if (ftp->debug)
+                printf("[FTP] PASV -> %u.%u.%u.%u:%u\n",
+                       ip[0], ip[1], ip[2], ip[3], *port);
+            return 0;
         }
-        return 0;
-    }
 
-    /* Fall through: this server speaks the extended dialect instead. */
-    ftp_send_cmd(FTP_CTRL_SOCKET, "EPSV");
-    code = ftp_read_reply(FTP_CTRL_SOCKET, buf, sizeof(buf), ftp->debug);
-    if (code == 229 && ftp_extract_epsv(buf, port) == 0) {
-        memcpy(ip, server_ip, sizeof(server_ip));
-        if (ftp->debug) {
-            printf("[FTP] EPSV -> %u.%u.%u.%u:%u\n", ip[0], ip[1], ip[2], ip[3], *port);
+        if (code == 500 || code == 502 || code == 504 || code == 522)
+        {
+            /* EPSV is only a fallback when the server explicitly rejects
+             * PASV as unsupported. */
+            if (!ftp_send_cmd(FTP_CTRL_SOCKET, "EPSV"))
+                code = -1;
+            else
+                code = ftp_read_reply(FTP_CTRL_SOCKET,
+                                      buf,
+                                      sizeof(buf),
+                                      ftp->debug);
+
+            if (code == 229 && ftp_extract_epsv(buf, port) == 0)
+            {
+                memcpy(ip, server_ip, sizeof(server_ip));
+                if (ftp->debug)
+                    printf("[FTP] EPSV -> %u.%u.%u.%u:%u\n",
+                           ip[0], ip[1], ip[2], ip[3], *port);
+                return 0;
+            }
+
+            if (ftp->debug)
+                printf("[FTP] EPSV failed with reply code %d: %s\n", code, buf);
         }
-        return 0;
+
+        if (ftp->debug)
+            printf("[FTP] PASV failed with reply code %d%s\n",
+                   code,
+                   code == 530 ? " (session needs login)" : "");
+
+        /* A timeout, send failure, or 530 indicates that this control
+         * session cannot be trusted. Reauthenticate before trying another
+         * command; never send PASV/EPSV on an unauthenticated connection. */
+        if (code != -1 && code != -2 && code != 530)
+            return -1;
+
+        ftp_session_authenticated = false;
+        if (attempt + 1u >= 2u || !ftp_restart_session(ftp))
+        {
+            if (ftp->debug)
+                printf("[FTP] Could not restore the authenticated control session\n");
+            return -1;
+        }
     }
 
-    if (ftp->debug) {
-        printf("[FTP] Failed to parse passive reply: %s\n", buf);
-    }
     return -1;
 }
 
@@ -353,9 +474,15 @@ bool ftp_download(ftp_client_t *ftp,
             return false;
 
         snprintf(buf, sizeof(buf), "RETR %s", remote_file);
-        ftp_send_cmd(FTP_CTRL_SOCKET, buf);
+        if (!ftp_send_cmd(FTP_CTRL_SOCKET, buf))
+        {
+            close(FTP_DATA_SOCKET);
+            return false;
+        }
 
         int transfer_code = ftp_read_reply(FTP_CTRL_SOCKET, buf, sizeof(buf), ftp->debug);
+        if (transfer_code == 530)
+            ftp_session_authenticated = false;
         if (transfer_code == 550)
         {
             close(FTP_DATA_SOCKET);
@@ -388,23 +515,88 @@ bool ftp_download(ftp_client_t *ftp,
             return false;
         }
 
-        /* Stream file bytes into the caller's bounded buffer. */
+        /* Stream file bytes into the caller's bounded buffer. recv() is
+         * blocking on these sockets, so only call it when data is available.
+         * In particular, do not call it with an empty CLOSE_WAIT socket:
+         * socket.c closes that socket internally instead of completing the
+         * FTP data-channel close handshake. */
+        absolute_time_t data_idle_deadline =
+            make_timeout_time_ms(FTP_DATA_IDLE_TIMEOUT_MS);
         while (true)
         {
+            uint16_t available = getSn_RX_RSR(FTP_DATA_SOCKET);
+            uint8_t socket_status = getSn_SR(FTP_DATA_SOCKET);
+
+            if (available == 0)
+            {
+                if (socket_status == SOCK_CLOSE_WAIT ||
+                    socket_status == SOCK_CLOSED)
+                    break;
+
+                if (time_reached(data_idle_deadline))
+                {
+                    if (ftp->debug)
+                        printf("[FTP] Data transfer for %s stalled; closing data socket\n",
+                               remote_file);
+                    ftp_restart_session(ftp);
+                    return false;
+                }
+
+                sleep_ms(1);
+                continue;
+            }
+
             int len = recv(FTP_DATA_SOCKET, data, sizeof(data));
 
-            if (len <= 0)
+            if (len > 0)
+            {
+                write_cb(data, (uint16_t)len);
+                data_idle_deadline =
+                    make_timeout_time_ms(FTP_DATA_IDLE_TIMEOUT_MS);
+                continue;
+            }
+
+            if (len == SOCK_BUSY)
+            {
+                sleep_ms(1);
+                continue;
+            }
+
+            socket_status = getSn_SR(FTP_DATA_SOCKET);
+            if (socket_status == SOCK_CLOSE_WAIT ||
+                socket_status == SOCK_CLOSED)
                 break;
 
-            write_cb(data, (uint16_t)len);
+            if (ftp->debug)
+                printf("[FTP] Data receive failed for %s (code %d)\n",
+                       remote_file,
+                       len);
+            ftp_restart_session(ftp);
+            return false;
         }
 
-        disconnect(FTP_DATA_SOCKET);
+        if (getSn_SR(FTP_DATA_SOCKET) != SOCK_CLOSED &&
+            disconnect(FTP_DATA_SOCKET) != SOCK_OK)
+        {
+            if (ftp->debug)
+                printf("[FTP] Could not close data connection for %s cleanly\n",
+                       remote_file);
+            ftp_restart_session(ftp);
+            return false;
+        }
 
         /* Consume the closing 'transfer complete' reply so the control channel
          * stays in sync for the next command. */
         int completion_code = ftp_read_reply(FTP_CTRL_SOCKET, buf, sizeof(buf), ftp->debug);
-        return completion_code == 226 || completion_code == 250;
+        if (completion_code == 226 || completion_code == 250)
+            return true;
+
+        if (ftp->debug)
+            printf("[FTP] RETR %s did not complete (reply code %d)\n",
+                   remote_file,
+                   completion_code);
+        ftp_restart_session(ftp);
+        return false;
     }
 
     return false;
@@ -442,16 +634,26 @@ bool ftp_upload(ftp_client_t *ftp,
 
     /* Binary mode is mandatory: without TYPE I a server may translate bytes
      * and corrupt the .bin files (the graph and the key ledger are binary). */
-    ftp_send_cmd(FTP_CTRL_SOCKET, "TYPE I");
+    if (!ftp_send_cmd(FTP_CTRL_SOCKET, "TYPE I"))
+    {
+        close(FTP_DATA_SOCKET);
+        return false;
+    }
     ftp_read_reply(FTP_CTRL_SOCKET, buf, sizeof(buf), ftp->debug);
 
     sprintf(buf, "STOR %s", remote_file);
-    ftp_send_cmd(FTP_CTRL_SOCKET, buf);
+    if (!ftp_send_cmd(FTP_CTRL_SOCKET, buf))
+    {
+        close(FTP_DATA_SOCKET);
+        return false;
+    }
 
     /* 150/125 mean 'ready for the data'; anything else means the server
      * refused the file, so the data socket must be released before failing. */
     int transfer_code = ftp_read_reply(FTP_CTRL_SOCKET, buf, sizeof(buf), ftp->debug);
     if (transfer_code != 150 && transfer_code != 125) {
+        if (transfer_code == 530)
+            ftp_session_authenticated = false;
         close(FTP_DATA_SOCKET);
         return false;
     }
@@ -459,14 +661,28 @@ bool ftp_upload(ftp_client_t *ftp,
     /* Push the buffer out, coping with short writes the same way
      * ftp_socket_send_all() does. The small sleep keeps the W5500 from being
      * saturated by back-to-back sends. */
+    absolute_time_t send_idle_deadline =
+        make_timeout_time_ms(FTP_SEND_IDLE_TIMEOUT_MS);
     while (sent < len) {
         int written = send(FTP_DATA_SOCKET, data + sent, len - sent);
         if (written > 0) {
             sent += (uint32_t)written;
+            send_idle_deadline =
+                make_timeout_time_ms(FTP_SEND_IDLE_TIMEOUT_MS);
             sleep_ms(2);
             continue;
         }
         if (written == 0) {
+            if (time_reached(send_idle_deadline)) {
+                if (ftp->debug) {
+                    printf("[FTP] Upload of %s stalled after %lu of %lu bytes\n",
+                           remote_file,
+                           (unsigned long)sent,
+                           (unsigned long)len);
+                }
+                close(FTP_DATA_SOCKET);
+                return false;
+            }
             sleep_ms(5);
             continue;
         }
@@ -498,10 +714,13 @@ bool ftp_upload(ftp_client_t *ftp,
  * upload fails, so the next attempt reconnects from scratch. */
 void ftp_disconnect(ftp_client_t *ftp)
 {
-    ftp_send_cmd(FTP_CTRL_SOCKET, "QUIT");
+    if (ftp_session_authenticated)
+        ftp_send_cmd(FTP_CTRL_SOCKET, "QUIT");
 
     char buf[128];
-    ftp_read_reply(FTP_CTRL_SOCKET, buf, sizeof(buf), ftp->debug);
+    if (ftp_session_authenticated)
+        ftp_read_reply(FTP_CTRL_SOCKET, buf, sizeof(buf), ftp->debug);
 
     close(FTP_CTRL_SOCKET);
+    ftp_session_authenticated = false;
 }

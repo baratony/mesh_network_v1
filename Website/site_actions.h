@@ -21,6 +21,8 @@
 #ifndef SITE_ACTIONS_H
 #define SITE_ACTIONS_H
 
+#include <stdbool.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -29,34 +31,25 @@ extern "C" {
  * The "Send" button in the compose window.
  * message: up to 200 characters, as typed by the visitor.
  */
-void site_action_discussion_send(const char *message);
+bool site_action_discussion_send(const char *message);
 
 /* --- Post Office ---------------------------------------------------------
  * The "Send" button of the compose form.
- * recipient: up to 100 characters, the addressee as typed.
+ * recipient: the addressee's eight-digit global node address.
  * message:   up to 1400 characters of letter body (the POST body).
  */
-void site_action_post_send(const char *recipient, const char *message);
+bool site_action_post_send(const char *recipient, const char *message);
 
-/* The "Refresh" button: re-read the letter list from the node's own storage. */
-void site_action_post_refresh(void);
-
-/* The "Inbox" / "All Messages" switches in the sidebar.
- * folder is either "inbox" or "all". */
-void site_action_post_show_folder(const char *folder);
-
-/* The "Compose" nav button and the "Compose Letter" sidebar shortcut. */
-void site_action_compose_open(void);
-
-/* The "-" minimise button in the compose window's title bar. */
-void site_action_compose_toggle(void);
+/* Home page: request a one-shot refresh of the FTP-backed site snapshot. */
+void site_action_snapshot_refresh(void);
+const char *site_action_snapshot_status(void);
 
 /* --- Curia Regis (Kings Court) -------------------------------------------
  * "Reset Node": restart this node and reconnect it to the mesh. */
-void site_action_node_reset(void);
+bool site_action_node_reset(void);
 
 /* "Regenerate Keys": build a fresh RSA key pair for this node. */
-void site_action_keys_regenerate(void);
+bool site_action_keys_regenerate(void);
 
 #ifdef __cplusplus
 }

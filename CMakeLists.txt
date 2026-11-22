@@ -53,6 +53,7 @@ target_link_libraries(ethernet_setup
     pico_stdlib
     hardware_spi
     hardware_gpio
+    pico_unique_id
 )
 
 # Add executable. Default name is the project name, version 0.1
@@ -89,11 +90,13 @@ target_link_libraries(mesh_network_v1
 
 target_link_libraries(mesh_network_v1
     ethernet_setup
+    hardware_flash
     hardware_gpio
     hardware_rtc
     hardware_uart
     hardware_regs
     pico_multicore
+    pico_flash
     pico_mbedtls
     pico_rand)
 
@@ -103,6 +106,23 @@ target_include_directories(mesh_network_v1 PRIVATE
         ${CMAKE_CURRENT_LIST_DIR}/Radio
         ${CMAKE_CURRENT_LIST_DIR}/Cryptographic_Functions
         ${CMAKE_CURRENT_LIST_DIR}/Website
+)
+
+# Keep the final 4 KiB sector of the Pico's 2 MiB flash out of the firmware
+# image; radio.c uses it to persist this node's local radio address.
+set(MESH_LOCAL_ADDRESS_FLASH_SIZE 4096)
+math(EXPR MESH_FIRMWARE_FLASH_SIZE "(2 * 1024 * 1024) - ${MESH_LOCAL_ADDRESS_FLASH_SIZE}")
+set(MESH_FLASH_REGION_DIR "${CMAKE_CURRENT_BINARY_DIR}/mesh_flash_region")
+file(MAKE_DIRECTORY "${MESH_FLASH_REGION_DIR}")
+set(PICO_FLASH_SIZE_BYTES_STRING "${MESH_FIRMWARE_FLASH_SIZE}")
+configure_file(
+    "${PICO_SDK_PATH}/src/rp2_common/pico_standard_link/pico_flash_region.template.ld"
+    "${MESH_FLASH_REGION_DIR}/pico_flash_region.ld"
+)
+pico_add_linker_script_override_path(
+    mesh_network_v1
+    "${MESH_FLASH_REGION_DIR}"
+    FILES pico_flash_region.ld
 )
 
 pico_add_extra_outputs(mesh_network_v1)

@@ -11,6 +11,7 @@
 #include <string.h>
 
 #include "pico/stdlib.h"
+#include "pico/flash.h"
 #include "pico/multicore.h"
 #include "pico/mutex.h"
 #include "hardware/rtc.h"
@@ -91,18 +92,16 @@
 /* How often Core 1 re-reads the ledgers into the snapshot the pages are
  * served from. A refresh is only ever done while the radio has nothing to
  * hand over, so this is a cost on the node, not a delay for a browser. */
-#define SITE_SNAPSHOT_REFRESH_MS 20000u
-
 /* ---------------------------------------------------------------------------
  * 2. Shared node state
  * --------------------------------------------------------------------------- */
 
 /* Replace these placeholders with the FTP server's connection details. */
 static ftp_client_t node_ftp = {
-    .server_ip = "192.168.12.103",
+    .server_ip = "192.168.12.109",
     .port = 21,
-    .username = "USERNAME_EXAMPLE",
-    .password = "PASSWORD_EXAMPLE",
+    .username = "TEST",
+    .password = "TEST",
     .debug = 1,
 };
 
@@ -128,9 +127,20 @@ static mpz_t shared_secret_empty;
    while Core 1 runs FTP. Every network access must be serialised.
    NOTE: the FTP calls inside radio.c must use the same lock. */
 static mutex_t network_lock;
+static volatile bool http_poll_pending;
 
-static void network_lock_enter(void) { mutex_enter_blocking(&network_lock); }
+static void network_lock_enter(void)
+{
+    while (http_poll_pending)
+        sleep_ms(1);
+
+    mutex_enter_blocking(&network_lock);
+}
 static void network_lock_exit(void)  { mutex_exit(&network_lock); }
+static bool network_lock_try_enter(void)
+{
+    return mutex_try_enter(&network_lock, NULL);
+}
 
 enum
 {
@@ -194,10 +204,8 @@ static bool send_reply(const radio_packet_t *request,
 
     uint16_t next_hop = E32_BROADCAST;
 
-    network_lock_enter();
     if (!radio_find_neighbor_local_address(&node_ftp, request->source, &next_hop))
         next_hop = E32_BROADCAST;
-    network_lock_exit();
 
     return radio_send_packet(&radio, &reply, next_hop, RADIO_CHANNEL);
 }
@@ -242,6 +250,18 @@ static bool packet_is_for_us(const radio_packet_t *packet)
 
 static bool packet_already_seen(const radio_packet_t *packet)
 {
+    /* Discovery PINGs always need a PONG, including retries that reuse the
+     * same sequence number. Do not suppress them through the duplicate cache. */
+    if (packet->command == RADIO_CMD_PING)
+        return false;
+
+    /* A lost RSA-fragment ACK makes the sender retransmit the same sequence.
+     * The reassembler recognizes exact duplicates and must see them to ACK
+     * the retry rather than letting this generic cache discard it. */
+    if (packet->command == RADIO_CMD_RELAY_RSA_KEYS &&
+        (packet->flags & RADIO_FLAG_FRAGMENT) != 0)
+        return false;
+
     uint32_t key = packet->source ^
                    (uint32_t)packet->sequence ^
                    ((uint32_t)packet->command << 12);
@@ -373,13 +393,11 @@ static void handle_get_status(const radio_packet_t *packet)
 
     uint8_t neighbor_count = 0;
 
-    network_lock_enter();
     if (radio_download_neighbor_file(&node_ftp))
     {
         radio_neighbor_t neighbors[RADIO_NEIGHBOR_COUNT_MAX];
         radio_parse_neighbor_file(neighbors, &neighbor_count);
     }
-    network_lock_exit();
 
     status[6] = neighbor_count;
     status[7] = shared_secret_valid ? 1u : 0u;
@@ -411,11 +429,9 @@ static bool forward_mesh_fragment(const radio_packet_t *packet)
 
     uint16_t next_hop_local_address = 0;
 
-    network_lock_enter();
     bool known = radio_find_neighbor_local_address(&node_ftp,
                                                   packet->path[hop],
                                                   &next_hop_local_address);
-    network_lock_exit();
 
     if (!known)
     {
@@ -451,18 +467,25 @@ static bool mesh_leg_is_ours(const radio_packet_t *packet)
 static void dispatch_packet(const radio_packet_t *packet)
 {
     printf("[Core 1] Dispachining Packets\n");
+    if (packet->command == RADIO_CMD_PING)
+    {
+        /* A PONG only needs the radio, not the W5500/FTP lock. Reply before
+         * any ledger work or Core 0 HTTP operation can delay discovery. */
+        Ping_Response(node_global_address,
+                      node_local_address,
+                      &radio,
+                      *packet);
+        printf("[Core 1] Ping Response\n");
+        return;
+    }
+
+    /* Packet handlers may use FTP and the W5500. Core 0 also owns W5500
+     * operations while polling HTTP, so hold the shared lock for the entire
+     * handler (including data transfers), not just selected FTP lookups. */
+    network_lock_enter();
     switch (packet->command)
     {
         /* --- application / control panel ---------------------------- */
-        case RADIO_CMD_PING:
-            Ping_Response(node_global_address,
-                          node_local_address,
-                          &radio,
-                          &node_ftp,
-                          *packet);
-            printf("[Core 1] Ping Response\n");
-            break;
-
         case RADIO_CMD_PONG:
             handle_pong(packet);
             printf("[Core 1] Pong Response\n");
@@ -651,6 +674,7 @@ static void dispatch_packet(const radio_packet_t *packet)
                    (unsigned long)packet->source);
             break;
     }
+    network_lock_exit();
 }
 
 /* ---------------------------------------------------------------------------
@@ -672,8 +696,8 @@ static void key_file_cb(uint8_t *data, uint16_t length)
     key_file_text[key_file_length] = '\0';
 }
 
-/* Key loading/generation is called with the network lock held. The generator
- * is also shared with "Regenerate Keys", so declare it before the loader. */
+/* The generator is also shared with "Regenerate Keys", so declare it before
+ * the loader. */
 static bool node_generate_rsa_keypair(void);
 
 static bool node_load_or_generate_rsa_keypair(void)
@@ -684,7 +708,11 @@ static bool node_load_or_generate_rsa_keypair(void)
     key_file_length = 0;
     key_file_text[0] = '\0';
 
-    if (ftp_download(&node_ftp, NODE_KEY_FILE, key_file_cb) &&
+    network_lock_enter();
+    bool downloaded = ftp_download(&node_ftp, NODE_KEY_FILE, key_file_cb);
+    network_lock_exit();
+
+    if (downloaded &&
         sscanf(key_file_text, "%699s %699s", modulus_text, exponent_text) == 2 &&
         mpz_set_str(rsa_public_modulus, modulus_text, 10) == 0 &&
         mpz_set_str(rsa_private_exponent, exponent_text, 10) == 0)
@@ -696,9 +724,8 @@ static bool node_load_or_generate_rsa_keypair(void)
     return node_generate_rsa_keypair();
 }
 
-/* Build a fresh RSA key pair and store it. The caller must already hold the
- * network lock: this runs at boot for a brand new node and from the
- * "Regenerate Keys" button. */
+/* Build a fresh RSA key pair without blocking HTTP during the CPU-intensive
+ * work, then acquire the network lock only for the FTP upload. */
 static bool node_generate_rsa_keypair(void)
 {
     enum
@@ -776,10 +803,14 @@ static bool node_generate_rsa_keypair(void)
         return false;
     }
 
-    if (!ftp_upload(&node_ftp,
-                    NODE_KEY_FILE,
-                    (uint8_t *)file,
-                    (uint32_t)length))
+    network_lock_enter();
+    bool uploaded = ftp_upload(&node_ftp,
+                               NODE_KEY_FILE,
+                               (uint8_t *)file,
+                               (uint32_t)length);
+    network_lock_exit();
+
+    if (!uploaded)
     {
         printf("[NODE] Could not save %s to the FTP server; check the FTP user's write permission and directory\n",
                NODE_KEY_FILE);
@@ -802,10 +833,11 @@ static bool join_mesh_as_new_node(void)
 {
     printf("[NODE] Brand new node, joining the mesh.\n");
 
-    /* Global address = creation date + current RTC time. */
-    node_global_address = radio_generate_global_address(NODE_CREATION_YEAR,
-                                                        NODE_CREATION_MONTH,
-                                                        NODE_CREATION_DAY);
+    if (node_global_address == 0)
+    {
+        printf("[NODE] Invalid global address; cannot join the mesh.\n");
+        return false;
+    }
 
     printf("[NODE] Global address: %08lX\n", (unsigned long)node_global_address);
 
@@ -824,7 +856,10 @@ static bool join_mesh_as_new_node(void)
 
     /* 2. Ask the neighbours for the addresses they already use and take a free
        one for ourselves. */
-    node_local_address = Generate_Local_Adress(node_global_address, &radio, &node_ftp);
+    node_local_address = Generate_Local_Adress(node_global_address,
+                                               &radio,
+                                               &node_ftp,
+                                               NULL);
 
     if (node_local_address == 0)
     {
@@ -834,6 +869,8 @@ static bool join_mesh_as_new_node(void)
     }
 
     printf("[NODE] Local address: %u\n", (unsigned int)node_local_address);
+    if (!radio_save_node_local_address(node_local_address))
+        printf("[NODE] Could not persist the assigned local address in flash\n");
 
     /* 3. Tell the neighbours about us and announce ourselves to the mesh. */
     if (!Send_Local_Adress_To_Neighbors(node_global_address,
@@ -842,25 +879,41 @@ static bool join_mesh_as_new_node(void)
                                         &node_ftp))
     {
         printf("[NODE] Could not register the local address with the neighbours\n");
+        network_lock_exit();
+        return false;
     }
 
+    printf("[CORE 1] Relay New Node.\n");
     if (!Relay_New_Node(node_global_address, &radio, &node_ftp))
     {
         printf("[NODE] Could not announce the new node\n");
+        network_lock_exit();
+        return false;
     }
 
     /* 4. Collect the network RSA keys and the global connection list. Both
      *    are checked: without them the node cannot verify signatures or plan
      *    a route, so a failure is worth reporting rather than ignoring. */
+    printf("[CORE 1] Request Global RSA keys.\n");
     if (!Request_Global_RSA_Keys(node_global_address, &radio, &node_ftp))
+    {
         printf("[NODE] No RSA key ledger from any neighbour\n");
+        network_lock_exit();
+        return false;
+    }
 
+    printf("[CORE 1] Request Global Connections.\n");
     if (!Request_Global_Connections(node_global_address, &radio, &node_ftp))
+    {
         printf("[NODE] No global connection graph yet\n");
+        network_lock_exit();
+        return false;
+    }
 
     /* 5. Publish our own public modulus. Nothing else in the program does
      *    that, so without this step the ledger never holds our key and every
      *    packet we send fails its signature check at the far end. */
+    printf("[CORE 1] Relay RSA Public Key\n");
     if (!Relay_RSA_Public_Key(node_global_address,
                               rsa_public_modulus,
                               &radio,
@@ -920,31 +973,37 @@ static bool join_mesh_as_new_node(void)
 #define LEDGER_PRIVATE_MESSAGES_FILE "private_mesagges.txt"
 #define LEDGER_DISCUSSION_FILE      "current_discussion.txt"
 
+enum
+{
+    SITE_SNAPSHOT_STATUS_IDLE = 0,
+    SITE_SNAPSHOT_STATUS_REQUESTED,
+    SITE_SNAPSHOT_STATUS_RUNNING,
+    SITE_SNAPSHOT_STATUS_COMPLETE
+};
+
+static volatile bool pending_snapshot_refresh;
+static volatile uint8_t site_snapshot_status;
+
 static char pending_public_text[SITE_ACTION_TEXT_MAX];
-static bool pending_public_active;
+static volatile bool pending_public_active;
 
 static char pending_private_text[SITE_ACTION_TEXT_MAX];
 static char pending_private_recipient[SITE_ACTION_NAME_MAX];
-static bool pending_private_active;
+static volatile bool pending_private_active;
 
-static bool pending_refresh_active;
-
-static char pending_folder_name[SITE_ACTION_NAME_MAX];
-static bool pending_folder_active;
-
-static bool pending_reset_active;
-static bool pending_keys_active;
+static volatile bool pending_reset_active;
+static volatile bool pending_keys_active;
 
 /* Discussion Hall: the visitor pressed "Send". Queue a public post. */
-void site_action_discussion_send(const char *message)
+bool site_action_discussion_send(const char *message)
 {
     if (message == NULL || message[0] == '\0')
-        return;
+        return false;
 
     /* One post at a time: a second click before the first was carried out is
      * dropped rather than overwriting it. */
     if (pending_public_active)
-        return;
+        return false;
 
     size_t length = strlen(message);
     if (length >= sizeof(pending_public_text))
@@ -953,17 +1012,18 @@ void site_action_discussion_send(const char *message)
     memcpy(pending_public_text, message, length);
     pending_public_text[length] = '\0';
     pending_public_active = true;
+    return true;
 }
 
 /* Post Office: the compose form was submitted. Queue a private letter. */
-void site_action_post_send(const char *recipient, const char *message)
+bool site_action_post_send(const char *recipient, const char *message)
 {
     if (recipient == NULL || message == NULL ||
         recipient[0] == '\0' || message[0] == '\0')
-        return;
+        return false;
 
     if (pending_private_active)
-        return;
+        return false;
 
     size_t length = strlen(message);
     if (length >= sizeof(pending_private_text))
@@ -979,53 +1039,51 @@ void site_action_post_send(const char *recipient, const char *message)
     memcpy(pending_private_recipient, recipient, length);
     pending_private_recipient[length] = '\0';
     pending_private_active = true;
+    return true;
 }
 
-/* Post Office: "Refresh". The page re-fetches the file for itself; queue a
- * re-read of the node's own copy so the two sides are looking at the same
- * list and the operator can see what is actually stored. */
-void site_action_post_refresh(void)
+void site_action_snapshot_refresh(void)
 {
-    pending_refresh_active = true;
-}
-
-/* Post Office: the "Inbox" / "All Messages" switches. */
-void site_action_post_show_folder(const char *folder)
-{
-    if (folder == NULL)
+    if (site_snapshot_status == SITE_SNAPSHOT_STATUS_REQUESTED ||
+        site_snapshot_status == SITE_SNAPSHOT_STATUS_RUNNING)
         return;
 
-    size_t length = strlen(folder);
-    if (length >= sizeof(pending_folder_name))
-        return;
-
-    memcpy(pending_folder_name, folder, length);
-    pending_folder_name[length] = '\0';
-    pending_folder_active = true;
+    pending_snapshot_refresh = true;
+    site_snapshot_status = SITE_SNAPSHOT_STATUS_REQUESTED;
+    printf("[SITE] Snapshot refresh requested from home page\n");
 }
 
-/* Post Office: "Compose" and the sidebar shortcut.
- * Nothing for the node to do: opening and minimising the compose window is
- * state inside the page (see Post_Office.html); no packet is involved. */
-void site_action_compose_open(void)
+const char *site_action_snapshot_status(void)
 {
-}
-
-/* Post Office: the minimise button of the compose window. */
-void site_action_compose_toggle(void)
-{
+    switch (site_snapshot_status)
+    {
+        case SITE_SNAPSHOT_STATUS_REQUESTED:
+            return "requested";
+        case SITE_SNAPSHOT_STATUS_RUNNING:
+            return "running";
+        case SITE_SNAPSHOT_STATUS_COMPLETE:
+            return "complete";
+        default:
+            return "idle";
+    }
 }
 
 /* Curia Regis: "Reset Node". */
-void site_action_node_reset(void)
+bool site_action_node_reset(void)
 {
+    if (pending_reset_active)
+        return false;
     pending_reset_active = true;
+    return true;
 }
 
 /* Curia Regis: "Regenerate Keys". */
-void site_action_keys_regenerate(void)
+bool site_action_keys_regenerate(void)
 {
+    if (pending_keys_active)
+        return false;
     pending_keys_active = true;
+    return true;
 }
 
 /* --- helpers used by the actions below -----------------------------------
@@ -1103,30 +1161,6 @@ static bool node_read_ledger_file(const char *file_name)
 
     return ftp_download(&node_ftp, file_name, ledger_text_cb) &&
            !ledger_text_overflow;
-}
-
-static bool node_show_ledger_file(const char *file_name)
-{
-    bool ok = false;
-
-    network_lock_enter();
-
-    if (node_read_ledger_file(file_name))
-    {
-        printf("[SITE] %s holds %u bytes:\n%.*s\n",
-               file_name,
-               (unsigned)ledger_text_length,
-               (int)ledger_text_length,
-               ledger_text);
-        ok = true;
-    }
-    else
-    {
-        printf("[SITE] %s is empty or could not be read\n", file_name);
-    }
-
-    network_lock_exit();
-    return ok;
 }
 
 /* --- the numbers the home page asks for ---------------------------------
@@ -1398,32 +1432,11 @@ static void run_public_message(void)
 
 /* The folder switches: "inbox" is the private letters, "all" adds the public
  * discussion of the hall. */
-static void run_folder_show(void)
-{
-    if (pending_folder_name[0] == '\0' ||
-        strcmp(pending_folder_name, "inbox") == 0)
-    {
-        node_show_ledger_file(LEDGER_PRIVATE_MESSAGES_FILE);
-        return;
-    }
-
-    if (strcmp(pending_folder_name, "all") == 0)
-    {
-        node_show_ledger_file(LEDGER_PRIVATE_MESSAGES_FILE);
-        node_show_ledger_file(LEDGER_DISCUSSION_FILE);
-        return;
-    }
-
-    printf("[SITE] Unknown folder \"%s\"\n", pending_folder_name);
-}
-
 /* "Regenerate Keys": a brand new RSA pair for this node, then publish the
  * new modulus so the mesh can verify what we send from now on. */
 static void run_keys_regenerate(void)
 {
-    network_lock_enter();
     bool generated = node_generate_rsa_keypair();
-    network_lock_exit();
 
     if (!generated)
     {
@@ -1456,20 +1469,27 @@ static void run_node_reset(void)
         printf("[SITE] The neighbours were not told we are rejoining\n");
 
     uint16_t local_address = Generate_Local_Adress(node_global_address,
-                                                  &radio,
-                                                  &node_ftp);
+                                                   &radio,
+                                                   &node_ftp,
+                                                   NULL);
 
     if (local_address == 0)
         printf("[SITE] No free radio address, keeping %u\n",
                (unsigned)node_local_address);
     else
+    {
         node_local_address = local_address;
+        if (!radio_save_node_local_address(node_local_address))
+            printf("[SITE] Could not persist the reset radio address in flash\n");
+    }
 
     if (!Send_Local_Adress_To_Neighbors(node_global_address,
                                         node_local_address,
                                         &radio,
                                         &node_ftp))
+    {
         printf("[SITE] The new radio address did not reach every neighbour\n");
+    }
 
     if (!Relay_New_Node(node_global_address, &radio, &node_ftp))
         printf("[SITE] The mesh was not told we rejoined\n");
@@ -1501,120 +1521,148 @@ static void run_node_reset(void)
  * reads them all, and it runs on Core 1: Core 0 answers browsers and must
  * never start a transfer of its own. The caller holds the network lock.
  * -------------------------------------------------------------------------- */
-static void site_publish_snapshot(void)
+enum
+{
+    SITE_SNAPSHOT_STAGE_NEIGHBORS = 0,
+    SITE_SNAPSHOT_STAGE_DISCUSSION,
+    SITE_SNAPSHOT_STAGE_PRIVATE_MESSAGES,
+    SITE_SNAPSHOT_STAGE_GRAPH,
+    SITE_SNAPSHOT_STAGE_FINISH,
+    SITE_SNAPSHOT_STAGE_COUNT
+};
+
+static uint8_t site_snapshot_stage;
+static size_t site_snapshot_discussion_length;
+static size_t site_snapshot_letters_length;
+static bool site_snapshot_refresh_pending;
+
+/* Perform one FTP-backed part of the snapshot, returning true when the
+ * complete snapshot has been refreshed. Splitting transfers between packet
+ * polls prevents a batch of ledger reads from delaying radio responses. */
+static bool site_publish_snapshot_step(void)
 {
     char value[SITE_STATS_VALUE_MAX];
 
-    /* This node's own identity and key. */
-    snprintf(value, sizeof(value), "%08lX", (unsigned long)node_global_address);
-    site_stats_set("node_address", value);
+    switch (site_snapshot_stage)
+    {
+        case SITE_SNAPSHOT_STAGE_NEIGHBORS:
+            snprintf(value, sizeof(value), "%08lX",
+                     (unsigned long)node_global_address);
+            site_stats_set("node_address", value);
 
-    snprintf(value, sizeof(value), "%u",
-             (unsigned)mpz_sizeinbase(rsa_public_modulus, 2));
-    site_stats_set("rsa_bits", value);
+            snprintf(value, sizeof(value), "%u",
+                     (unsigned)mpz_sizeinbase(rsa_public_modulus, 2));
+            site_stats_set("rsa_bits", value);
+            snprintf(value, sizeof(value), "%u", SITE_NODE_PROCESSOR_MHZ);
+            site_stats_set("processor_mhz", value);
+            site_stats_set("data_rate", SITE_NODE_DATA_RATE_KBS);
+            site_publish_neighbors();
+            break;
 
-    /* The two hardware numbers of this node. */
-    snprintf(value, sizeof(value), "%u", SITE_NODE_PROCESSOR_MHZ);
-    site_stats_set("processor_mhz", value);
+        case SITE_SNAPSHOT_STAGE_DISCUSSION:
+            site_snapshot_discussion_length = 0u;
+            if (node_read_ledger_file(LEDGER_DISCUSSION_FILE))
+            {
+                site_snapshot_discussion_length = ledger_text_length;
+                printf("[SITE] Refreshed %s snapshot (%u bytes)\n",
+                       LEDGER_DISCUSSION_FILE,
+                       (unsigned)ledger_text_length);
+            }
+            else
+            {
+                printf("[SITE] Could not refresh %s snapshot\n",
+                       LEDGER_DISCUSSION_FILE);
+            }
+            site_stats_set_text(LEDGER_DISCUSSION_FILE,
+                                ledger_text,
+                                site_snapshot_discussion_length);
+            break;
 
-    site_stats_set("data_rate", SITE_NODE_DATA_RATE_KBS);
+        case SITE_SNAPSHOT_STAGE_PRIVATE_MESSAGES:
+            site_snapshot_letters_length = 0u;
+            if (node_read_ledger_file(LEDGER_PRIVATE_MESSAGES_FILE))
+                site_snapshot_letters_length = ledger_text_length;
+            site_stats_set_text(LEDGER_PRIVATE_MESSAGES_FILE,
+                                ledger_text,
+                                site_snapshot_letters_length);
 
-    site_publish_neighbors();
+            snprintf(value, sizeof(value), "%u",
+                     (unsigned)site_count_text_lines(ledger_text,
+                                                     site_snapshot_letters_length));
+            site_stats_set("letters_received", value);
+            break;
 
-    /* The two ledgers the pages show, and what is in them. */
-    size_t discussion_length = 0u;
-    if (node_read_ledger_file(LEDGER_DISCUSSION_FILE))
-        discussion_length = ledger_text_length;
-    site_stats_set_text(LEDGER_DISCUSSION_FILE, ledger_text, discussion_length);
+        case SITE_SNAPSHOT_STAGE_GRAPH:
+            snprintf(value, sizeof(value), "%u",
+                     (unsigned)site_count_graph_nodes());
+            site_stats_set("reachable_nodes", value);
+            break;
 
-    size_t letters_length = 0u;
-    if (node_read_ledger_file(LEDGER_PRIVATE_MESSAGES_FILE))
-        letters_length = ledger_text_length;
-    site_stats_set_text(LEDGER_PRIVATE_MESSAGES_FILE, ledger_text, letters_length);
+        case SITE_SNAPSHOT_STAGE_FINISH:
+        {
+            size_t used = site_snapshot_discussion_length >
+                                  site_snapshot_letters_length
+                              ? site_snapshot_discussion_length
+                              : site_snapshot_letters_length;
+            size_t left = used < SITE_LEDGER_LIMIT
+                              ? SITE_LEDGER_LIMIT - used
+                              : 0u;
+            snprintf(value, sizeof(value), "%u", (unsigned)left);
+            site_stats_set("ledger_space", value);
+            site_snapshot_stage = SITE_SNAPSHOT_STAGE_NEIGHBORS;
+            if (site_snapshot_status == SITE_SNAPSHOT_STATUS_RUNNING)
+                site_snapshot_status = SITE_SNAPSHOT_STATUS_COMPLETE;
+            printf("[SITE] Site snapshot refresh complete\n");
+            return true;
+        }
 
-    snprintf(value, sizeof(value), "%u",
-             (unsigned)site_count_text_lines(ledger_text, letters_length));
-    site_stats_set("letters_received", value);
+        default:
+            site_snapshot_stage = SITE_SNAPSHOT_STAGE_NEIGHBORS;
+            return false;
+    }
 
-    /* The size of the mesh as this node can see it. */
-    snprintf(value, sizeof(value), "%u", (unsigned)site_count_graph_nodes());
-    site_stats_set("reachable_nodes", value);
-
-    /* How much more the node can still record. The ledgers are the node's
-     * only storage, and radio.c refuses to write past SITE_LEDGER_LIMIT. */
-    size_t used = (discussion_length > letters_length) ? discussion_length : letters_length;
-    size_t left = (used < SITE_LEDGER_LIMIT) ? (SITE_LEDGER_LIMIT - used) : 0u;
-
-    snprintf(value, sizeof(value), "%u", (unsigned)left);
-    site_stats_set("ledger_space", value);
+    ++site_snapshot_stage;
+    return false;
 }
 
 /* Carry out whatever the buttons queued, on Core 1. Called between packets so
  * a send never interrupts the receive loop. */
 static void service_pending_site_actions(void)
 {
-    bool did_anything = false;
-
     if (pending_public_active)
     {
-        pending_public_active = false;
         run_public_message();
-        did_anything = true;
+        pending_public_active = false;
     }
 
     if (pending_private_active)
     {
-        pending_private_active = false;
         run_private_letter();
-        did_anything = true;
-    }
-
-    if (pending_refresh_active)
-    {
-        pending_refresh_active = false;
-        node_show_ledger_file(LEDGER_PRIVATE_MESSAGES_FILE);
-        did_anything = true;
-    }
-
-    if (pending_folder_active)
-    {
-        pending_folder_active = false;
-        run_folder_show();
-        did_anything = true;
+        pending_private_active = false;
     }
 
     if (pending_keys_active)
     {
-        pending_keys_active = false;
         run_keys_regenerate();
-        did_anything = true;
+        pending_keys_active = false;
     }
 
     /* Last: this is the longest operation and it blocks the receive loop for
      * as long as the join sequence takes. */
     if (pending_reset_active)
     {
-        pending_reset_active = false;
         run_node_reset();
-        did_anything = true;
+        pending_reset_active = false;
     }
 
-    /* A button that touched the mesh changed what the pages should show, so
-     * re-read the ledgers straight away: the next click on the page then
-     * shows the new record rather than the one from before it. */
-    if (did_anything)
+    if (pending_snapshot_refresh)
     {
-        network_lock_enter();
-        site_publish_snapshot();
-        network_lock_exit();
+        pending_snapshot_refresh = false;
+        site_snapshot_stage = SITE_SNAPSHOT_STAGE_NEIGHBORS;
+        site_snapshot_refresh_pending = true;
+        site_snapshot_status = SITE_SNAPSHOT_STATUS_RUNNING;
     }
 }
-
-/* When the next snapshot is due. Only Core 1 reads or writes these, and only
- * from the one place in its receive loop, so nothing else has to agree with
- * them. */
-static bool site_snapshot_due_valid = false;
-static absolute_time_t site_snapshot_due;
 
 /* Keep draining and logging the radio UART if normal mesh startup cannot
  * continue. The packet decoder prints every byte before validating frames. */
@@ -1636,6 +1684,9 @@ static void radio_debug_monitor(void)
 
 void second_core_code(void)
 {
+    if (!flash_safe_execute_core_init())
+        printf("[FLASH] Could not initialize flash safety on core 1\n");
+
     /* Wake the E32 module. */
     e32_init(&radio, RADIO_UART, RADIO_TX_PIN, RADIO_RX_PIN, RADIO_M0_PIN, RADIO_M1_PIN);
 
@@ -1653,9 +1704,22 @@ void second_core_code(void)
 
     printf("[CORE 1] E32 radio is ready.\n");
 
-    /* The FTP client runs on this core. */
-    network_lock_enter();
+    uint32_t previous_global_address = 0;
+    bool identity_was_loaded =
+        radio_load_node_identity(&previous_global_address, NULL);
+    if (identity_was_loaded)
+    {
+        node_global_address = previous_global_address;
+        printf("[NODE] Restored global address %08lX from flash.\n",
+               (unsigned long)node_global_address);
+    }
+    else
+    {
+        node_global_address = 0;
+    }
 
+    /* The FTP client runs on this core. Lock each connection/login attempt,
+     * not the retry delays, so Core 0 can poll HTTP between attempts. */
     bool ftp_connected = false;
     bool ftp_ready = false;
 
@@ -1667,9 +1731,11 @@ void second_core_code(void)
             printf("[CORE 1] Attempting to connect to the FTP server again.\n");
         }
 
+        network_lock_enter();
         ftp_connected = ftp_connect(&node_ftp);
         if (ftp_connected)
             ftp_ready = ftp_login(&node_ftp);
+        network_lock_exit();
     }
 
     if (!ftp_ready)
@@ -1679,7 +1745,6 @@ void second_core_code(void)
         else
             printf("[CORE 1] FTP connection failed; check the server address and network.\n");
 
-        network_lock_exit();
         multicore_fifo_push_blocking(FTP_STARTUP_FAILED);
         return;
     }
@@ -1691,18 +1756,55 @@ void second_core_code(void)
     if (!node_load_or_generate_rsa_keypair())
     {
         printf("[CORE 1] node_load_or_generate_rsa_keypair.\n");
-        network_lock_exit();
     }
 
     printf("[CORE 1] checking if new node.\n");
     /* Brand new node? local_neighbors.txt is missing, empty or invalid. */
+    network_lock_enter();
     bool new_node = radio_is_new_node(&node_ftp);
-
     network_lock_exit();
 
     if (new_node)
     {
         printf("[CORE 1] New Node Detected! Starting intilization process.\n");
+        node_local_address = 0;
+        if (!radio_clear_node_identity())
+        {
+            printf("[NODE] Cannot assign a fresh identity because flash erase failed.\n");
+            node_global_address = 0;
+        }
+        else
+        {
+            node_global_address = radio_generate_global_address(
+                NODE_CREATION_YEAR,
+                NODE_CREATION_MONTH,
+                NODE_CREATION_DAY);
+
+            if (identity_was_loaded &&
+                node_global_address == previous_global_address)
+            {
+                if (node_global_address == UINT32_MAX)
+                    node_global_address = 0;
+                else
+                    ++node_global_address;
+            }
+
+            if (node_global_address == 0)
+            {
+                printf("[NODE] Could not generate a fresh global address.\n");
+            }
+            else if (!radio_save_node_global_address(node_global_address))
+            {
+                printf("[NODE] Could not persist the fresh global address.\n");
+                node_global_address = 0;
+            }
+            else
+            {
+                printf("[NODE] Generated and saved fresh global address %08lX.\n",
+                       (unsigned long)node_global_address);
+            }
+        }
+
         /* JOIN_MESH_ATTEMPTS in total, not one plus five more: an
          * isolated node returns false from join_mesh_as_new_node() now that
          * Find_Neighbors reports what it heard, so the loop really does run
@@ -1724,9 +1826,10 @@ void second_core_code(void)
         if (!joined)
         {
             printf("[CORE 1] No neighbours found after %d attempts. "
-                   "This node is isolated; it will not join the mesh.\n",
+                   "This node is isolated; it will continue in receive-only "
+                   "mode and keep dispatching packets.\n",
                    JOIN_MESH_ATTEMPTS);
-            return;
+            node_local_address = 0;
         }
     }
     else
@@ -1734,52 +1837,113 @@ void second_core_code(void)
         /* We already belong to the mesh: read the neighbour list again and
            re-claim a local address. */
         printf("[CORE 1] Previous node registered, enetering normal operartion.\n");
+        if (!identity_was_loaded)
+        {
+            node_global_address = radio_generate_global_address(
+                NODE_CREATION_YEAR,
+                NODE_CREATION_MONTH,
+                NODE_CREATION_DAY);
+            if (node_global_address == 0)
+            {
+                printf("[NODE] Could not generate a valid global address from the RTC.\n");
+            }
+            else if (!radio_save_node_global_address(node_global_address))
+            {
+                printf("[NODE] Could not persist global address %08lX in flash.\n",
+                       (unsigned long)node_global_address);
+            }
+            else
+            {
+                printf("[NODE] Saved global address %08lX to flash.\n",
+                       (unsigned long)node_global_address);
+            }
+        }
+
         network_lock_enter();
 
-        node_local_address = Generate_Local_Adress(node_global_address, &radio, &node_ftp);
+        bool address_was_persisted =
+            radio_load_node_local_address(&node_local_address);
+        bool address_was_remembered = false;
+        bool address_announced = address_was_persisted;
+
+        if (!address_was_persisted)
+        {
+            node_local_address = Generate_Local_Adress(node_global_address,
+                                                       &radio,
+                                                       &node_ftp,
+                                                       &address_was_remembered);
+            if (node_local_address != 0 &&
+                !radio_save_node_local_address(node_local_address))
+            {
+                printf("[NODE] Could not persist the recovered local address in flash\n");
+            }
+
+            address_announced =
+                node_local_address != 0 &&
+                (address_was_remembered ||
+                 Send_Local_Adress_To_Neighbors(node_global_address,
+                                                node_local_address,
+                                                &radio,
+                                                &node_ftp));
+
+        }
 
         network_lock_exit();
 
-        printf("[NODE] Rejoined as %08lX with local address %u\n",
-               (unsigned long)node_global_address,
-               (unsigned int)node_local_address);
+        if (node_local_address == 0)
+        {
+            printf("[NODE] Could not assign a local radio address; "
+                   "neighbor address announcements were not sent.\n");
+        }
+        else
+        {
+            if (!address_announced)
+                printf("[NODE] Could not announce the local address to every neighbor.\n");
+        }
     }
 
     /* The pages need something to show before the first browser arrives, so
      * the snapshot is taken once here, right after the node is known to the
      * mesh. */
 
-    network_lock_enter();
-    site_publish_snapshot();
-    network_lock_exit();
+    site_snapshot_stage = SITE_SNAPSHOT_STAGE_NEIGHBORS;
+    site_snapshot_refresh_pending = true;
     printf("[CORE 1] Dispaching packets.\n");
     /* Receive, sort and dispatch. */
     while (true)
     {
-        /* Anything the control panel queued is carried out here, between
-         * packets, so a send never interrupts the receive loop. */
-        service_pending_site_actions();
-
         radio_packet_t packet;
+        bool packet_received = radio_receive_packet(&radio, &packet);
 
-        if (!radio_receive_packet(&radio, &packet))
+        /* Service an incoming PING before queued site work or snapshot FTP
+         * reads. The PONG path is radio-only and does not acquire the W5500
+         * lock, so it remains available while Core 0 serves HTTP. */
+        if (packet_received &&
+            packet.command == RADIO_CMD_PING &&
+            packet_is_for_us(&packet))
         {
+            if (!packet_already_seen(&packet))
+                dispatch_packet(&packet);
+            continue;
+        }
+
+        if (!packet_received)
+        {
+            /* Run queued site work only when the radio has no packet ready.
+             * This keeps any received packet from waiting behind an FTP or
+             * application operation. */
+            service_pending_site_actions();
             sleep_ms(1);
 
-            /* The radio has nothing to hand over, so this is a safe point
-             * for one more read of the ledgers. Doing it here rather than
-             * at the top of the loop is what keeps a refresh from swallowing
-             * a packet that is on its way in. */
-            if (!site_snapshot_due_valid || time_reached(site_snapshot_due))
+            if (site_snapshot_refresh_pending)
             {
-                site_snapshot_due = make_timeout_time_ms(SITE_SNAPSHOT_REFRESH_MS);
-                site_snapshot_due_valid = true;
-
                 network_lock_enter();
-                site_publish_snapshot();
+                (void)site_publish_snapshot_step();
                 network_lock_exit();
+                if (site_snapshot_stage == SITE_SNAPSHOT_STAGE_NEIGHBORS &&
+                    !pending_snapshot_refresh)
+                    site_snapshot_refresh_pending = false;
             }
-
             continue;
         }
 
@@ -1801,6 +1965,8 @@ void second_core_code(void)
 
 int main(void)
 {
+    if (!flash_safe_execute_core_init())
+        printf("[FLASH] Could not initialize flash safety on core 0\n");
 
     vreg_set_voltage(VREG_VOLTAGE_1_25);
     set_sys_clock_khz(250000, true);
@@ -1828,7 +1994,13 @@ int main(void)
     };
 
     printf("[CORE 0] Setting Up W5500.\n");
-    init_w5500(&w5500);
+    bool ethernet_ready = init_w5500(&w5500);
+
+    if (ethernet_ready)
+    {
+        printf("[CORE 0] Setting Up HTTP server.\n");
+        http_server_init();
+    }
 
     /* The global address is built from the RTC, so the clock must run and be
        set to the node creation date. */
@@ -1854,16 +2026,6 @@ int main(void)
 
     printf("[CORE 0] Launching core 1 to connect to FTP.\n");
     multicore_launch_core1(second_core_code);
-
-    uint32_t ftp_startup_status = multicore_fifo_pop_blocking();
-    if (ftp_startup_status == FTP_STARTUP_FAILED)
-        printf("[CORE 0] FTP startup failed; starting the HTTP website anyway.\n");
-
-    network_lock_enter();
-    printf("[CORE 0] Setting Up HTTP server.\n");
-    http_server_init();
-    network_lock_exit();
-
 
     // e32_init(&radio, RADIO_UART, RADIO_TX_PIN, RADIO_RX_PIN, RADIO_M0_PIN, RADIO_M1_PIN);
 
@@ -1931,11 +2093,27 @@ int main(void)
 
     // radio_debug_monitor();
 
+    bool ftp_startup_status_reported = false;
     while (true)
     {
-        network_lock_enter();
-        http_server_poll();
-        network_lock_exit();
+        if (!ftp_startup_status_reported && multicore_fifo_rvalid())
+        {
+            uint32_t ftp_startup_status = multicore_fifo_pop_blocking();
+            if (ftp_startup_status == FTP_STARTUP_FAILED)
+                printf("[CORE 0] FTP startup failed; HTTP service remains active.\n");
+            ftp_startup_status_reported = true;
+        }
+
+        if (ethernet_ready)
+        {
+            http_poll_pending = true;
+            if (network_lock_try_enter())
+            {
+                http_server_poll();
+                network_lock_exit();
+                http_poll_pending = false;
+            }
+        }
         sleep_ms(10);
     }
 }

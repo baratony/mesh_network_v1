@@ -5,6 +5,7 @@
 extern "C" {
 #endif
 
+#include <stdbool.h>
 #include "hardware/spi.h"
 
 typedef struct {
@@ -20,10 +21,10 @@ typedef struct {
  * Initialize the W5500 Ethernet controller and configure its network settings.
  *
  * This function initializes the configured Pico SPI peripheral, resets the
- * W5500, installs the WIZnet SPI callbacks, and applies the static network
- * configuration.
+ * W5500, installs the WIZnet SPI callbacks, and applies the configured static
+ * network settings.
  */
-void init_w5500(const ethernet_w5500_config_t *config);
+bool init_w5500(const ethernet_w5500_config_t *config);
 
 /** Open the HTTP listener on port 80 using W5500 socket 2. */
 void http_server_init(void);

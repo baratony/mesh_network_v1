@@ -319,14 +319,19 @@
             >
             <button class="send-button" type="submit">Send</button>
         </form>
-        <div class="compose-hint">Messages appear here locally and are not saved to the text file.</div>
+        <div class="compose-hint" id="discussionStatus" role="status" aria-live="polite">
+            Messages appear here locally and are not saved to the text file.
+        </div>
     </section>
 
     <script>
-        fetch("current_discussion.txt")
+        fetch("/Discussion_Hall/current_discussion.txt", { cache: "no-store" })
             .then(response => {
                 if (!response.ok) {
-                    throw new Error("Could not load the text file.");
+                    throw new Error(
+                        "Could not load the discussion (HTTP " +
+                        response.status + ")."
+                    );
                 }
 
                 return response.text();
@@ -339,7 +344,7 @@
                     "Error loading messages: " + error.message;
             });
 
-        function sendMessage(event) {
+        async function sendMessage(event) {
             event.preventDefault();
 
             const input = document.getElementById("message");
@@ -349,20 +354,32 @@
                 return;
             }
 
-            const messages = document.getElementById("messages");
+            const status = document.getElementById("discussionStatus");
+            const button = document.querySelector("#messageForm button[type=submit]");
+            button.disabled = true;
+            status.textContent = "Queueing message...";
 
-            messages.textContent +=
-                (messages.textContent ? "\n" : "") +
-                "you: " + message;
+            try {
+                const response = await fetch(
+                    "/action/discussion_send?message=" + encodeURIComponent(message),
+                    { cache: "no-store" }
+                );
+                const result = await response.text();
+                if (!response.ok) {
+                    throw new Error(result || "HTTP " + response.status);
+                }
 
-            input.value = "";
-
-            /* Hand the message to the node itself. The reply is not needed
-             * here: what happens to it is decided on the C side, in
-             * site_action_discussion_send(). The request is fire-and-forget,
-             * so a failure must not break the page. */
-            fetch("/action/discussion_send?message=" + encodeURIComponent(message))
-                .catch(function () {});
+                const messages = document.getElementById("messages");
+                messages.textContent +=
+                    (messages.textContent ? "\n" : "") + "you: " + message;
+                input.value = "";
+                status.textContent =
+                    "Message queued; the node will send it to reachable neighbors.";
+            } catch (error) {
+                status.textContent = "Could not queue message: " + error.message;
+            } finally {
+                button.disabled = false;
+            }
         }
 
         document.getElementById("messageForm").addEventListener(

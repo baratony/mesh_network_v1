@@ -49,6 +49,10 @@ typedef struct
  * stack array in radio.c, so raising it also raises stack usage. */
 #define RADIO_NEIGHBOR_COUNT_MAX 8
 
+/* Keep assigned E32 node addresses in a compact range. Zero means unknown,
+ * and 0xFFFF is reserved by the radio for broadcast. */
+#define RADIO_LOCAL_ADDRESS_MAX 7u
+
 /* -------------------------------------------------------------------------
  * THE LEDGER (local state kept on the FTP server)
  *
@@ -69,6 +73,16 @@ bool radio_download_neighbor_file(ftp_client_t *ftp);
  * Pico has never joined a mesh, so it must run the full join sequence. */
 bool radio_is_new_node(ftp_client_t *ftp);
 
+/* Load/store this node's global and local addresses in its reserved flash
+ * sector. A zero local address means the global identity is saved, but local
+ * radio-address assignment has not completed yet. */
+bool radio_load_node_identity(uint32_t *global_address,
+                              uint16_t *local_address);
+bool radio_clear_node_identity(void);
+bool radio_save_node_global_address(uint32_t global_address);
+bool radio_load_node_local_address(uint16_t *local_address);
+bool radio_save_node_local_address(uint16_t local_address);
+
 /* The lookup every send needs: given a target's global address, which local
  * radio address do we put in e32_send_fixed()? Also used to validate that a
  * reply really came from a neighbour we know. */
@@ -85,10 +99,14 @@ bool radio_find_neighbor_local_address(ftp_client_t *ftp,
  * ------------------------------------------------------------------------- */
 
 /* Ask every neighbour for its neighbour list, collect all local addresses in
- * use, then pick an unused random one. Returns 0 if none is free. */
+ * use, then reuse this node's previous address if available or select a free
+ * one. Zero is reserved to mean unknown; returns zero if no address is
+ * available. `address_was_remembered` is optional and is true only when a
+ * stored, conflict-free address was reused. */
 uint16_t Generate_Local_Adress(uint32_t global_address,
                                e32_t *radio,
-                               ftp_client_t *ftp);
+                               ftp_client_t *ftp,
+                               bool *address_was_remembered);
 
 /* -------------------------------------------------------------------------
  * NEIGHBOUR LIST EXCHANGE
@@ -129,9 +147,9 @@ bool Respond_To_Global_Connections_Request(uint32_t global_address,
  *
  * Every node signs the packets it sends with its own RSA private key. For
  * another node to check that signature it needs the sender's public modulus,
- * which it can only get from the shared ledger. Same chunked transfer as the
- * graph, plus a CRC-32 of the whole file because a wrong key silently breaks
- * every later signature check.
+ * which it can only get from the shared ledger. The file is transferred in
+ * radio-sized, acknowledged fragments and protected by a CRC-32 because a
+ * wrong key silently breaks every later signature check.
  * ------------------------------------------------------------------------- */
 bool Request_Global_RSA_Keys(uint32_t global_address,
                              e32_t *radio,
@@ -282,7 +300,6 @@ bool Find_Neighbors(uint32_t Global_Adress, e32_t *radio, ftp_client_t *ftp);
 void Ping_Response(uint32_t Global_Adress,
                    uint16_t Local_Adress,
                    e32_t *radio,
-                   ftp_client_t *ftp,
                    radio_packet_t sender_packet);
 
 /* Step 3 of the join sequence: publish the local address we just chose to

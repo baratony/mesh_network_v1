@@ -298,13 +298,13 @@
                         <section class="action danger">
                             <h3>Restart the node</h3>
                             <p>Restart this node and reconnect it to the network.</p>
-                            <button type="button" onclick="askNode('/action/node_reset')">Reset Node</button>
+                            <button type="button" onclick="askNode('/action/node_reset', this)">Reset Node</button>
                         </section>
 
                         <section class="action">
                             <h3>Replace the node keys</h3>
                             <p>Generate a new RSA key pair for this node.</p>
-                            <button type="button" onclick="askNode('/action/keys_regenerate')">Regenerate Keys</button>
+                            <button type="button" onclick="askNode('/action/keys_regenerate', this)">Regenerate Keys</button>
                         </section>
                     </div>
 
@@ -322,8 +322,25 @@
     <script>
         /* Ask this node to do something. The path names a function in
          * mesh_network_v1.c; see Website/site_actions.h for the list. */
-        function askNode(url) {
-            fetch(url).catch(function () {});
+        async function askNode(url, button) {
+            const notice = document.querySelector(".notice");
+            button.disabled = true;
+            notice.textContent = "Queueing node action...";
+
+            try {
+                const response = await fetch(url, { cache: "no-store" });
+                const result = await response.text();
+                if (!response.ok) {
+                    throw new Error(result || "HTTP " + response.status);
+                }
+
+                notice.textContent =
+                    "Action queued. Check the node log for its completion result.";
+            } catch (error) {
+                notice.textContent = "Action failed: " + error.message;
+            } finally {
+                button.disabled = false;
+            }
         }
     </script>
 </body>

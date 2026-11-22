@@ -300,6 +300,8 @@
                     <div class="actions">
                         <a class="action-link" href="/Discussion_Hall/Discussion_Hall.html">Enter Discussion Hall</a>
                         <a class="action-link" href="/Post_Office/Post_Office.html">Enter Post Office</a>
+                        <button class="action-link" id="snapshotRefreshButton" type="button">Refresh Site Data</button>
+                        <span id="snapshotRefreshStatus" role="status" aria-live="polite"></span>
                     </div>
                 </div>
             </section>
@@ -353,5 +355,45 @@
     </div>
 
     <footer>Domostroi · A home among the connected nodes</footer>
+    <script>
+        const snapshotRefreshButton = document.getElementById("snapshotRefreshButton");
+        const snapshotRefreshStatus = document.getElementById("snapshotRefreshStatus");
+
+        snapshotRefreshButton.addEventListener("click", async () => {
+            snapshotRefreshButton.disabled = true;
+            snapshotRefreshStatus.textContent = "Refreshing site data...";
+
+            try {
+                const request = await fetch("/action/site_snapshot_refresh", {
+                    cache: "no-store"
+                });
+                if (!request.ok) {
+                    throw new Error("Refresh request failed (HTTP " + request.status + ").");
+                }
+
+                while (true) {
+                    await new Promise(resolve => setTimeout(resolve, 1000));
+                    const response = await fetch("/action/site_snapshot_status", {
+                        cache: "no-store"
+                    });
+                    if (!response.ok) {
+                        throw new Error("Could not check refresh status.");
+                    }
+
+                    const status = (await response.text()).trim();
+                    if (status === "complete") {
+                        window.location.reload();
+                        return;
+                    }
+                    if (status === "idle") {
+                        throw new Error("Refresh was not started.");
+                    }
+                }
+            } catch (error) {
+                snapshotRefreshStatus.textContent = error.message;
+                snapshotRefreshButton.disabled = false;
+            }
+        });
+    </script>
 </body>
 </html>

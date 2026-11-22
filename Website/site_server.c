@@ -14,6 +14,7 @@
 #include "socket.h"
 #include "wizchip_conf.h"
 
+#include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -21,6 +22,7 @@
 
 #define HTTP_SOCKET       2
 #define HTTP_PORT         80
+#define HTTP_SEND_TIMEOUT_MS 5000
 
 /* A request is assembled across several recv() calls: the W5500 hands back
  * whatever arrived since the last call, not whole requests. */
@@ -43,6 +45,8 @@
 
 static char request_buffer[SITE_REQUEST_MAX];
 static size_t request_length;
+static bool http_client_connected;
+static absolute_time_t http_rx_diagnostic_due;
 
 /* Decoded copies of the query arguments, so the handlers always receive a
  * plain, NUL-terminated C string of bounded length. */
@@ -55,15 +59,16 @@ static char arg_body[SITE_REQUEST_MAX];
 /* --------------------------------------------------------------------------
  * Writing the response
  *
- * send() on a W5500 accepts at most a small block per call and may report
- * SOCK_BUSY, meaning "not now". This loop copes with both: it advances only
- * by what was really accepted and retries after a short sleep. A hard error
- * aborts, which is the only way a page can fail to load.
+ * The socket is nonblocking, so send() may report SOCK_BUSY while the W5500
+ * finishes a previous block. Retry without advancing until that block is
+ * accepted, but bound the wait so a stalled connection cannot hold the shared
+ * network lock indefinitely.
  * -------------------------------------------------------------------------- */
 
 static int site_send_all(const char *data, size_t length)
 {
     size_t sent = 0;
+    absolute_time_t deadline = make_timeout_time_ms(HTTP_SEND_TIMEOUT_MS);
 
     while (sent < length)
     {
@@ -78,15 +83,23 @@ static int site_send_all(const char *data, size_t length)
         if (written > 0)
         {
             sent += (size_t)written;
+            deadline = make_timeout_time_ms(HTTP_SEND_TIMEOUT_MS);
             continue;
         }
 
         if (written == SOCK_BUSY || written == 0)
         {
+            if (time_reached(deadline))
+            {
+                printf("[HTTP] send timed out after %u ms\n",
+                       (unsigned)HTTP_SEND_TIMEOUT_MS);
+                return -1;
+            }
             sleep_ms(2);
             continue;
         }
 
+        printf("[HTTP] send failed: %ld\n", (long)written);
         return -1;
     }
 
@@ -101,6 +114,10 @@ static void site_send_status(int code, const char *body)
 
     if (code == 200)
         reason = "OK";
+    else if (code == 202)
+        reason = "Accepted";
+    else if (code == 409)
+        reason = "Conflict";
     else if (code == 404)
         reason = "Not Found";
     else
@@ -218,6 +235,7 @@ static void site_send_plain(const char *body, size_t length)
                                   "HTTP/1.1 200 OK\r\n"
                                   "Content-Type: text/plain; charset=utf-8\r\n"
                                   "Content-Length: %u\r\n"
+                                  "Cache-Control: no-store\r\n"
                                   "Connection: close\r\n"
                                   "\r\n",
                                   (unsigned)length);
@@ -253,7 +271,7 @@ static int site_request_complete(void)
     /* No header terminator yet, and no room for more: give up on what we have
      * rather than stall the browser forever. */
     if (separator == NULL)
-        return request_length >= sizeof(request_buffer) ? 1 : 0;
+        return request_length >= sizeof(request_buffer) - 1u ? 1 : 0;
 
     /* No body was promised. */
     if (separator[4] == '\0')
@@ -540,7 +558,12 @@ static void site_dispatch(void)
         const uint8_t *body = site_stats_get(site_ledger_pages[i].file_name, &body_length);
 
         if (body != NULL)
+        {
+            printf("[HTTP] serving %s snapshot (%u bytes)\n",
+                   site_ledger_pages[i].file_name,
+                   (unsigned)body_length);
             site_send_plain((const char *)body, body_length);
+        }
         else
         {
             /* Nothing has been read yet. Fall back to the compiled-in copy
@@ -582,13 +605,29 @@ static void site_dispatch(void)
     const char *separator = strstr(request_buffer, "\r\n\r\n");
     const char *body = (separator != NULL) ? (separator + 4) : "";
 
-    /* Each branch decodes only the arguments that action uses, then calls its
-     * handler. The handlers live in mesh_network_v1.c and are intentionally
-     * empty for now: pressing the button is wired up, what it does is not. */
+    /* Each branch decodes the arguments it needs, then queues or performs the
+     * matching node action. The handlers live in mesh_network_v1.c. */
     if (strcmp(action, "discussion_send") == 0)
     {
         site_decode_arg(query, "message", arg_first, sizeof(arg_first));
-        site_action_discussion_send(arg_first);
+        if (!site_action_discussion_send(arg_first))
+        {
+            site_send_status(409, "Node is busy or the message is empty.");
+            return;
+        }
+        site_send_status(202, "queued");
+        return;
+    }
+    else if (strcmp(action, "site_snapshot_refresh") == 0)
+    {
+        site_action_snapshot_refresh();
+        site_send_status(200, "queued");
+        return;
+    }
+    else if (strcmp(action, "site_snapshot_status") == 0)
+    {
+        site_send_status(200, site_action_snapshot_status());
+        return;
     }
     else if (strcmp(action, "post_send") == 0)
     {
@@ -600,23 +639,34 @@ static void site_dispatch(void)
         memcpy(arg_body, body, body_length);
         arg_body[body_length] = '\0';
 
-        site_action_post_send(arg_first, arg_body);
+        if (!site_action_post_send(arg_first, arg_body))
+        {
+            site_send_status(409, "Node is busy or the recipient/message is empty.");
+            return;
+        }
+        site_send_status(202, "queued");
+        return;
     }
-    else if (strcmp(action, "post_refresh") == 0)
-        site_action_post_refresh();
-    else if (strcmp(action, "post_folder") == 0)
-    {
-        site_decode_arg(query, "folder", arg_first, sizeof(arg_first));
-        site_action_post_show_folder(arg_first);
-    }
-    else if (strcmp(action, "compose_open") == 0)
-        site_action_compose_open();
-    else if (strcmp(action, "compose_toggle") == 0)
-        site_action_compose_toggle();
     else if (strcmp(action, "node_reset") == 0)
-        site_action_node_reset();
+    {
+        if (!site_action_node_reset())
+        {
+            site_send_status(409, "Node reset is already queued.");
+            return;
+        }
+        site_send_status(202, "queued");
+        return;
+    }
     else if (strcmp(action, "keys_regenerate") == 0)
-        site_action_keys_regenerate();
+    {
+        if (!site_action_keys_regenerate())
+        {
+            site_send_status(409, "Key regeneration is already queued.");
+            return;
+        }
+        site_send_status(202, "queued");
+        return;
+    }
     else
     {
         printf("[HTTP] unknown action %s\n", action);
@@ -624,9 +674,7 @@ static void site_dispatch(void)
         return;
     }
 
-    /* An action has no page of its own; the browser keeps showing the page it
-     * came from, so a bare 200 is the correct answer. */
-    site_send_status(200, "");
+    site_send_status(202, "queued");
 }
 
 /* --------------------------------------------------------------------------
@@ -639,7 +687,7 @@ void http_server_init(void)
      * mode the W5500 waits for a browser to connect to this node's own IP;
      * there is no connect() to a remote address, because the browser IS the
      * remote end. */
-    int8_t result = socket(HTTP_SOCKET, Sn_MR_TCP, HTTP_PORT, 0);
+    int8_t result = socket(HTTP_SOCKET, Sn_MR_TCP, HTTP_PORT, SF_IO_NONBLOCK);
     if (result < 0)
     {
         printf("[HTTP] socket open failed: %d\n", (int)result);
@@ -649,10 +697,12 @@ void http_server_init(void)
     if (listen(HTTP_SOCKET) != SOCK_OK)
     {
         printf("[HTTP] listen failed\n");
+        close(HTTP_SOCKET);
         return;
     }
 
     request_length = 0;
+    http_client_connected = false;
 
     printf("[HTTP] site server listening on port %u\n", HTTP_PORT);
 }
@@ -663,10 +713,26 @@ void http_server_poll(void)
     {
         case SOCK_ESTABLISHED:
         {
-            /* A browser is connected. Append whatever arrived since last time. */
-            if (getSn_RX_RSR(HTTP_SOCKET) > 0)
+            if (!http_client_connected)
             {
-                size_t room = sizeof(request_buffer) - request_length;
+                printf("[HTTP] TCP client connected\n");
+                http_client_connected = true;
+                http_rx_diagnostic_due = make_timeout_time_ms(1000);
+            }
+
+            /* A browser is connected. Append whatever arrived since last time. */
+            uint16_t available = getSn_RX_RSR(HTTP_SOCKET);
+            if (time_reached(http_rx_diagnostic_due))
+            {
+                printf("[HTTP] waiting for request data (RX=%u, state=0x%02X)\n",
+                       (unsigned)available,
+                       (unsigned)getSn_SR(HTTP_SOCKET));
+                http_rx_diagnostic_due = make_timeout_time_ms(1000);
+            }
+
+            if (available > 0)
+            {
+                size_t room = sizeof(request_buffer) - request_length - 1u;
                 if (room == 0)
                 {
                     /* Overrun: answer with what we have and start over. */
@@ -682,11 +748,14 @@ void http_server_poll(void)
 
                 if (received > 0)
                 {
+                    printf("[HTTP] received %ld request bytes\n", (long)received);
                     request_length += (size_t)received;
                     request_buffer[request_length] = '\0';
 
                     if (site_request_complete())
                     {
+                        printf("[HTTP] request received (%u bytes)\n",
+                               (unsigned)request_length);
                         site_dispatch();
                         request_length = 0;
 
@@ -696,20 +765,41 @@ void http_server_poll(void)
                         disconnect(HTTP_SOCKET);
                     }
                 }
+                else
+                {
+                    printf("[HTTP] recv returned %ld with RX=%u\n",
+                           (long)received,
+                           (unsigned)getSn_RX_RSR(HTTP_SOCKET));
+                }
             }
             break;
         }
 
         case SOCK_CLOSE_WAIT:
+            http_client_connected = false;
+            request_length = 0;
             disconnect(HTTP_SOCKET);
             break;
 
         case SOCK_CLOSED:
+            http_client_connected = false;
             http_server_init();
             break;
 
+        case SOCK_INIT:
+            if (listen(HTTP_SOCKET) != SOCK_OK)
+            {
+                printf("[HTTP] listener recovery failed\n");
+                close(HTTP_SOCKET);
+            }
+            break;
+
+        case SOCK_LISTEN:
+            http_client_connected = false;
+            break;
+
         default:
-            /* SOCK_LISTEN / SOCK_BUSY: idle, nothing to do this round. */
+            /* The socket is transitioning; let the W5500 finish. */
             break;
     }
 }

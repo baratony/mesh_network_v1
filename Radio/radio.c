@@ -18,23 +18,21 @@
  *   radio.c (here)    = the meaning of each command. Every function here is
  *                        either a REQUESTER (sends something on our behalf)
  *                        or a RESPONDER (reacts to a packet we received).
- *   Ethernet_FTP/     = the persistent storage. The node's whole idea of the
- *                        mesh is a handful of files on an FTP server.
+ *   Ethernet_FTP/     = shared network storage for mesh ledgers.
  *   Cryptographic_Functions/ = mini-GMP bignum maths: RSA, DH, SHA-256,
  *                        ChaCha20-Poly1305.
  *
- * THE THREE FILES THAT ARE THE NODE'S MEMORY
- * ------------------------------------------
+ * Shared mesh ledgers are stored in these FTP files:
  *   local_neighbors.txt      text: GLOBAL,LOCAL per line. Physical map.
  *   global_connections.bin   rows of 9 uint32: [self, up to 8 neighbours].
  *                            The map of the whole mesh.
  *   global_rsa_key_list      rows of [4-byte global address | 256-byte modulus].
  *                            Who can verify whose signature.
- *   node_rsa_key.txt         this node's own modulus + private exponent.
  *
  * The static buffers at the top of this file are the in-RAM copies of those
  * files. FTP callbacks fill them, handlers edit them in place, and ftp_upload
- * writes them back. That is the whole data flow of the program.
+ * writes them back. This node's own local radio address is stored separately
+ * in a reserved flash sector.
  * ==========================================================================*/
 #include "ebyte_e32.h"
 #include <stdio.h>
@@ -44,6 +42,9 @@
 #include <limits.h>
 #include "pico/stdlib.h"
 #include "pico/rand.h"
+#include "pico/flash.h"
+#include "hardware/flash.h"
+#include "hardware/regs/addressmap.h"
 #include "hardware/uart.h"
 #include "hardware/spi.h"
 #include "radio_packet_protocol.h"
@@ -62,10 +63,18 @@
 #define RADIO_CONNECTION_RECORD_SIZE 6
 #define RADIO_CONNECTIONS_PER_PACKET 8
 #define RADIO_CONNECTION_RESPONSE_TIMEOUT_MS 5000
+#define RADIO_JOIN_ACK_TIMEOUT_MS 30000u
+#define RADIO_LOCAL_ADDRESS_FLASH_OFFSET \
+    (PICO_FLASH_SIZE_BYTES - FLASH_SECTOR_SIZE)
+#define RADIO_NODE_IDENTITY_RECORD_SIZE 16u
+#define RADIO_NODE_IDENTITY_MAGIC_0 0x4Du
+#define RADIO_NODE_IDENTITY_MAGIC_1 0x53u
+#define RADIO_NODE_IDENTITY_MAGIC_2 0x48u
+#define RADIO_NODE_IDENTITY_MAGIC_3 0x31u
 /* --- global connection graph ---------------------------------------------
  * One row = the node itself plus up to 8 neighbours, all 32-bit global
- * addresses, zero padded. Files are moved over the radio in RADIO_MAX_DATA
- * sized chunks, hence the 8-byte chunk header [total length | offset]. */
+ * addresses, zero padded. Transfer chunks carry total length, offset and a
+ * CRC-32, with 28 data bytes so each encoded packet fits the radio frame. */
 #define RADIO_GLOBAL_CONNECTIONS_FILE "global_connections.bin"
 #define RADIO_GLOBAL_CONNECTIONS_ROW_SIZE (9u * sizeof(uint32_t))
 #define RADIO_NEW_NODE_RECORD_SIZE (9u * sizeof(uint32_t))
@@ -73,10 +82,14 @@
  * to ~450 nodes and, together with RADIO_GLOBAL_ROUTE_MAX_JUMPS, keeps the
  * breadth-first search in Find_Shortest_Global_Route stack-safe. */
 #define RADIO_GLOBAL_CONNECTIONS_FILE_MAX_SIZE 4096
-#define RADIO_GLOBAL_CONNECTIONS_CHUNK_HEADER_SIZE 8
+#define RADIO_GLOBAL_CONNECTIONS_CHUNK_HEADER_SIZE 8u
+#define RADIO_GLOBAL_CONNECTIONS_CHUNK_DATA_SIZE \
+    (RADIO_RSA_RELAY_FRAGMENT_DATA_SIZE - \
+     (RADIO_GLOBAL_CONNECTIONS_CHUNK_HEADER_SIZE - \
+      RADIO_RSA_RELAY_FRAGMENT_HEADER_SIZE))
 #define RADIO_GLOBAL_CONNECTIONS_CHUNK_SIZE \
-    (RADIO_MAX_DATA - RADIO_GLOBAL_CONNECTIONS_CHUNK_HEADER_SIZE)
-#define RADIO_GLOBAL_CONNECTIONS_RESPONSE_TIMEOUT_MS 10000
+    RADIO_GLOBAL_CONNECTIONS_CHUNK_DATA_SIZE
+#define RADIO_GLOBAL_CONNECTIONS_RESPONSE_TIMEOUT_MS 900000u
 #define RADIO_GLOBAL_ROUTE_MAX_JUMPS 14
 #define RADIO_GLOBAL_ROUTE_MAX_ADDRESSES 16
 #define RADIO_GLOBAL_CONNECTIONS_MAX_NODES \
@@ -85,15 +98,20 @@
     (RADIO_GLOBAL_CONNECTIONS_FILE_MAX_SIZE / RADIO_GLOBAL_CONNECTIONS_ROW_SIZE)
 /* --- RSA public-key ledger -----------------------------------------------
  * A row is 4 bytes of global address + the full 2048-bit modulus, so 16 KiB
- * holds only 31 keys. The 12-byte chunk header adds a CRC-32 of the whole
- * file: a half-received key list would silently break every signature check
- * later, so it must be verified before being stored. */
-#define RADIO_GLOBAL_RSA_KEYS_FILE "global_rsa_key_list"
+ * holds only 31 keys. Transfers use radio-sized fragments with a CRC-32 of
+ * the whole file: a half-received key list would silently break every
+ * signature check later, so it must be verified before being stored. */
+#define RADIO_GLOBAL_RSA_KEYS_FILE "global_rsa_key_list.txt"
 #define RADIO_GLOBAL_RSA_KEYS_FILE_MAX_SIZE 16384
-#define RADIO_GLOBAL_RSA_KEYS_CHUNK_HEADER_SIZE 12
-#define RADIO_GLOBAL_RSA_KEYS_CHUNK_SIZE \
-    (RADIO_MAX_DATA - RADIO_GLOBAL_RSA_KEYS_CHUNK_HEADER_SIZE)
-#define RADIO_GLOBAL_RSA_KEYS_RESPONSE_TIMEOUT_MS 10000
+/* [total length:u16 | offset:u16 | whole-file CRC32:u32]. Keeping this
+ * metadata plus 28 bytes of file data fits the same 36-byte payload envelope
+ * used by the 30-byte RSA-modulus relay fragments. */
+#define RADIO_GLOBAL_RSA_KEYS_CHUNK_HEADER_SIZE 8u
+#define RADIO_GLOBAL_RSA_KEYS_CHUNK_DATA_SIZE \
+    (RADIO_RSA_RELAY_FRAGMENT_DATA_SIZE - \
+     (RADIO_GLOBAL_RSA_KEYS_CHUNK_HEADER_SIZE - \
+      RADIO_RSA_RELAY_FRAGMENT_HEADER_SIZE))
+#define RADIO_GLOBAL_RSA_KEYS_RESPONSE_TIMEOUT_MS 180000u
 #define RADIO_GLOBAL_RSA_KEYS_ATTEMPTS_PER_NEIGHBOR 2
 /* --- crypto sizes --------------------------------------------------------
  * RSA is done at full 2048-bit strength because the modulus doubles as the
@@ -107,6 +125,12 @@
 #define RADIO_RSA_PUBLIC_MODULUS_BITS 2048
 #define RADIO_RSA_PUBLIC_MODULUS_SIZE (RADIO_RSA_PUBLIC_MODULUS_BITS / 8)
 #define RADIO_RSA_KEY_ROW_SIZE (sizeof(uint32_t) + RADIO_RSA_PUBLIC_MODULUS_SIZE)
+#define RADIO_RSA_RELAY_FRAGMENT_HEADER_SIZE 6u
+/* 30 data + 6 header yields a 55-byte protocol frame; with the E32's
+ * three-byte fixed-address prefix, the UART frame is 58 bytes. */
+#define RADIO_RSA_RELAY_FRAGMENT_DATA_SIZE 30u
+#define RADIO_RSA_RELAY_FRAGMENT_RETRIES 3u
+#define RADIO_RSA_RELAY_ACK_TIMEOUT_MS 2000u
 #define RADIO_DH_MODULUS_BITS 1023u
 #define RADIO_DH_FIELD_SIZE ((RADIO_DH_MODULUS_BITS + 7u) / 8u)
 #define RADIO_DH_MESSAGE_SIZE (2u * RADIO_DH_FIELD_SIZE)
@@ -126,6 +150,10 @@
 #define RADIO_DH_RSA_FRAGMENT_DATA_SIZE \
     (RADIO_MAX_DATA - RADIO_DH_RSA_FRAGMENT_HEADER_SIZE)
 
+_Static_assert(RADIO_GLOBAL_RSA_KEYS_CHUNK_DATA_SIZE == 28u,
+               "Global RSA chunks must fit in one E32 frame");
+_Static_assert(RADIO_GLOBAL_CONNECTIONS_CHUNK_DATA_SIZE == 28u,
+               "Global connection chunks must fit in one E32 frame");
 
 /* ==========================================================================
  * THE NODE'S ENTIRE STATE, in RAM, mirroring the files on the FTP server.
@@ -187,6 +215,14 @@ static bool dh_pending_active;
 static uint32_t dh_responder_pending_source;
 static uint16_t dh_responder_pending_sequence;
 static bool dh_responder_pending_active;
+static uint8_t rsa_relay_reassembly[RADIO_RSA_PUBLIC_MODULUS_SIZE];
+static uint32_t rsa_relay_reassembly_owner;
+static uint32_t rsa_relay_reassembly_sender;
+static uint16_t rsa_relay_reassembly_length;
+static uint16_t rsa_relay_last_fragment_offset;
+static uint8_t rsa_relay_last_fragment_length;
+static bool rsa_relay_last_fragment_valid;
+static bool rsa_relay_reassembly_active;
 
 /* Forward declarations: the byte helpers are used by almost every function
  * below, including ones defined before them. */
@@ -240,6 +276,292 @@ static void radio_neighbor_file_cb(uint8_t *data, uint16_t length)
     memcpy(&neighbor_file[neighbor_file_length], data, length);
     neighbor_file_length += length;
     neighbor_file[neighbor_file_length] = '\0';
+}
+
+static bool radio_read_node_identity(uint32_t *global_address,
+                                     uint16_t *local_address)
+{
+    const uint8_t *record =
+        (const uint8_t *)(uintptr_t)(XIP_BASE +
+                                     RADIO_LOCAL_ADDRESS_FLASH_OFFSET);
+
+    uint32_t stored_global_address =
+        ((uint32_t)record[4] << 24) |
+        ((uint32_t)record[5] << 16) |
+        ((uint32_t)record[6] << 8) |
+        (uint32_t)record[7];
+    uint8_t stored_local_address = record[8];
+
+    if (record[0] != RADIO_NODE_IDENTITY_MAGIC_0 ||
+        record[1] != RADIO_NODE_IDENTITY_MAGIC_1 ||
+        record[2] != RADIO_NODE_IDENTITY_MAGIC_2 ||
+        record[3] != RADIO_NODE_IDENTITY_MAGIC_3 ||
+        record[9] != (uint8_t)~record[4] ||
+        record[10] != (uint8_t)~record[5] ||
+        record[11] != (uint8_t)~record[6] ||
+        record[12] != (uint8_t)~record[7] ||
+        record[13] != (uint8_t)~stored_local_address ||
+        record[14] != 0xA5u ||
+        record[15] != 0x5Au ||
+        stored_global_address == 0 ||
+        stored_local_address > RADIO_LOCAL_ADDRESS_MAX)
+        return false;
+
+    if (global_address != NULL)
+        *global_address = stored_global_address;
+    if (local_address != NULL)
+        *local_address = stored_local_address;
+    return true;
+}
+
+bool radio_load_node_identity(uint32_t *global_address,
+                              uint16_t *local_address)
+{
+    if (global_address == NULL && local_address == NULL)
+        return false;
+
+    uint32_t stored_global_address;
+    uint16_t stored_local_address;
+    if (!radio_read_node_identity(&stored_global_address,
+                                  &stored_local_address))
+        return false;
+
+    if (global_address != NULL)
+        *global_address = stored_global_address;
+    if (local_address != NULL)
+        *local_address = stored_local_address;
+    return true;
+}
+
+static void radio_program_node_identity(void *context)
+{
+    const uint8_t *record = (const uint8_t *)context;
+    uint8_t page[FLASH_PAGE_SIZE];
+    memset(page, 0xFF, sizeof(page));
+    memcpy(page, record, RADIO_NODE_IDENTITY_RECORD_SIZE);
+
+    flash_range_erase(RADIO_LOCAL_ADDRESS_FLASH_OFFSET, FLASH_SECTOR_SIZE);
+    flash_range_program(RADIO_LOCAL_ADDRESS_FLASH_OFFSET,
+                        page,
+                        sizeof(page));
+}
+
+static void radio_erase_node_identity(void *context)
+{
+    (void)context;
+    flash_range_erase(RADIO_LOCAL_ADDRESS_FLASH_OFFSET, FLASH_SECTOR_SIZE);
+}
+
+bool radio_clear_node_identity(void)
+{
+    int result = flash_safe_execute(radio_erase_node_identity, NULL, 1000u);
+    if (result != PICO_OK)
+    {
+        printf("[FLASH] Could not erase node identity (error %d)\n", result);
+        return false;
+    }
+
+    return true;
+}
+
+static bool radio_save_node_identity(uint32_t global_address,
+                                     uint16_t local_address)
+{
+    if (global_address == 0 || local_address > RADIO_LOCAL_ADDRESS_MAX)
+        return false;
+
+    uint32_t stored_global_address;
+    uint16_t stored_local_address;
+    if (radio_read_node_identity(&stored_global_address,
+                                 &stored_local_address) &&
+        stored_global_address == global_address &&
+        stored_local_address == local_address)
+        return true;
+
+    uint8_t record[RADIO_NODE_IDENTITY_RECORD_SIZE] = {
+        RADIO_NODE_IDENTITY_MAGIC_0,
+        RADIO_NODE_IDENTITY_MAGIC_1,
+        RADIO_NODE_IDENTITY_MAGIC_2,
+        RADIO_NODE_IDENTITY_MAGIC_3,
+        (uint8_t)(global_address >> 24),
+        (uint8_t)(global_address >> 16),
+        (uint8_t)(global_address >> 8),
+        (uint8_t)global_address,
+        (uint8_t)local_address,
+        (uint8_t)~(global_address >> 24),
+        (uint8_t)~(global_address >> 16),
+        (uint8_t)~(global_address >> 8),
+        (uint8_t)~global_address,
+        (uint8_t)~local_address,
+        0xA5u,
+        0x5Au,
+    };
+
+    int result = flash_safe_execute(radio_program_node_identity,
+                                    record,
+                                    1000u);
+    if (result != PICO_OK)
+    {
+        printf("[FLASH] Could not save node identity (error %d)\n",
+               result);
+        return false;
+    }
+
+    return true;
+}
+
+bool radio_save_node_global_address(uint32_t global_address)
+{
+    if (global_address == 0)
+        return false;
+
+    uint16_t local_address = 0;
+    uint32_t stored_global_address;
+    if (radio_read_node_identity(&stored_global_address, &local_address) &&
+        stored_global_address == global_address)
+        return true;
+
+    return radio_save_node_identity(global_address, local_address);
+}
+
+bool radio_load_node_local_address(uint16_t *local_address)
+{
+    return local_address != NULL &&
+           radio_load_node_identity(NULL, local_address) &&
+           *local_address != 0;
+}
+
+bool radio_save_node_local_address(uint16_t local_address)
+{
+    uint32_t global_address;
+    if (local_address == 0 ||
+        local_address > RADIO_LOCAL_ADDRESS_MAX ||
+        !radio_load_node_identity(&global_address, NULL))
+        return false;
+
+    return radio_save_node_identity(global_address, local_address);
+}
+
+static bool radio_send_request_ack(uint32_t global_address,
+                                   e32_t *radio,
+                                   const radio_packet_t *request)
+{
+    if (global_address == 0 || radio == NULL || request == NULL ||
+        request->source == 0)
+        return false;
+
+    radio_packet_t acknowledgement;
+    return radio_packet_create(&acknowledgement,
+                               global_address,
+                               request->source,
+                               RADIO_CMD_ACK,
+                               RADIO_FLAG_ACK,
+                               request->sequence) &&
+           radio_send_packet(radio, &acknowledgement, 0xFFFFu, 0);
+}
+
+static bool radio_ack_matches(const radio_packet_t *packet,
+                              uint32_t destination,
+                              uint32_t source,
+                              uint16_t sequence)
+{
+    return packet->command == RADIO_CMD_ACK &&
+           (packet->flags & RADIO_FLAG_ACK) != 0 &&
+           packet->destination == destination &&
+           packet->source == source &&
+           packet->sequence == sequence;
+}
+
+static uint16_t radio_next_join_sequence(void)
+{
+    static uint16_t sequence;
+    ++sequence;
+    if (sequence == 0)
+        ++sequence;
+    return sequence;
+}
+
+static bool radio_wait_for_any_neighbor_ack(e32_t *radio,
+                                            uint32_t global_address,
+                                            const radio_neighbor_t *neighbors,
+                                            uint8_t neighbor_count,
+                                            uint16_t sequence)
+{
+    absolute_time_t timeout =
+        make_timeout_time_ms(RADIO_JOIN_ACK_TIMEOUT_MS);
+
+    while (!time_reached(timeout))
+    {
+        radio_packet_t response;
+        if (radio_receive_packet(radio, &response) &&
+            response.command == RADIO_CMD_ACK &&
+            (response.flags & RADIO_FLAG_ACK) != 0 &&
+            response.destination == global_address &&
+            response.sequence == sequence)
+        {
+            for (uint8_t i = 0; i < neighbor_count; ++i)
+            {
+                if (response.source == neighbors[i].global_address)
+                {
+                    printf("[RADIO] Join ACK received from %08lX\n",
+                           (unsigned long)response.source);
+                    return true;
+                }
+            }
+        }
+
+        sleep_ms(1);
+    }
+
+    printf("[RADIO] No neighbor acknowledged packet %u\n",
+           (unsigned int)sequence);
+    return false;
+}
+
+static bool radio_wait_for_rsa_fragment_ack(e32_t *radio,
+                                            uint32_t global_address,
+                                            uint32_t neighbor_address,
+                                            uint16_t sequence)
+{
+    absolute_time_t timeout =
+        make_timeout_time_ms(RADIO_RSA_RELAY_ACK_TIMEOUT_MS);
+
+    while (!time_reached(timeout))
+    {
+        radio_packet_t response;
+        if (radio_receive_packet(radio, &response) &&
+            response.command == RADIO_CMD_ACK &&
+            (response.flags & RADIO_FLAG_ACK) != 0 &&
+            response.sequence == sequence &&
+            response.source == neighbor_address &&
+            response.destination == global_address)
+            return true;
+
+        sleep_ms(1);
+    }
+
+    return false;
+}
+
+static bool radio_send_direct_ack(uint32_t global_address,
+                                  uint32_t neighbor_address,
+                                  uint16_t neighbor_local_address,
+                                  uint16_t sequence,
+                                  e32_t *radio)
+{
+    radio_packet_t acknowledgement;
+    return radio_packet_create(&acknowledgement,
+                               global_address,
+                               neighbor_address,
+                               RADIO_CMD_ACK,
+                               RADIO_FLAG_ACK,
+                               sequence) &&
+           radio_send_packet(radio,
+                             &acknowledgement,
+                             neighbor_local_address == 0
+                                 ? 0xFFFFu
+                                 : neighbor_local_address,
+                             0);
 }
 
 /* Same pattern for global_connections.bin. Binary, so no terminator byte is
@@ -296,6 +618,36 @@ static uint32_t radio_crc32(const uint8_t *data, size_t length)
     }
 
     return ~crc;
+}
+
+/* Legacy FTP copies of this binary ledger may have one text line ending
+ * after the final row (260 row bytes plus LF, or CRLF). Normalize only that
+ * exact suffix; any other partial row remains invalid. */
+static bool radio_normalize_rsa_key_ledger(void)
+{
+    if (global_rsa_keys_file_overflow)
+        return false;
+
+    size_t remainder = global_rsa_keys_file_length % RADIO_RSA_KEY_ROW_SIZE;
+    if (remainder == 0)
+        return true;
+
+    if (remainder == 1 &&
+        global_rsa_keys_file[global_rsa_keys_file_length - 1] == '\n')
+    {
+        --global_rsa_keys_file_length;
+        return true;
+    }
+
+    if (remainder == 2 &&
+        global_rsa_keys_file[global_rsa_keys_file_length - 2] == '\r' &&
+        global_rsa_keys_file[global_rsa_keys_file_length - 1] == '\n')
+    {
+        global_rsa_keys_file_length -= 2;
+        return true;
+    }
+
+    return false;
 }
 
 /* Is this node's public key already in the ledger? Keeps the relay of a key
@@ -587,7 +939,7 @@ static bool radio_load_rsa_public_key(ftp_client_t *ftp,
         !ftp_download(ftp,
                       RADIO_GLOBAL_RSA_KEYS_FILE,
                       radio_global_rsa_keys_file_cb) ||
-        global_rsa_keys_file_overflow ||
+        !radio_normalize_rsa_key_ledger() ||
         global_rsa_keys_file_length % RADIO_RSA_KEY_ROW_SIZE != 0)
         return false;
 
@@ -1032,7 +1384,8 @@ bool radio_parse_neighbor_file(radio_neighbor_t *neighbors,
 
             /* Strict acceptance test, including the range checks. */
             if (global_end == separator && *local_end == '\0' &&
-                global_address <= UINT32_MAX && local_address <= UINT16_MAX)
+                global_address <= UINT32_MAX &&
+                local_address <= RADIO_LOCAL_ADDRESS_MAX)
             {
                 neighbors[count].global_address = (uint32_t)global_address;
                 neighbors[count].local_address = (uint16_t)local_address;
@@ -1110,8 +1463,10 @@ static bool radio_download_neighbor_file_or_empty(ftp_client_t *ftp)
 bool radio_is_new_node(ftp_client_t *ftp)
 {
     if (!radio_download_neighbor_file(ftp))
+    {
         printf("[CORE 1] Downloading Neighbor file.\n");
         return true;
+    }
 
     radio_neighbor_t neighbors[RADIO_NEIGHBOR_COUNT_MAX];
     uint8_t neighbor_count = 0;
@@ -1210,7 +1565,6 @@ static bool radio_local_address_used(const uint16_t *addresses,
     return false;
 }
 
-
 /* -------------------------------------------------------------------------
  * LOCAL ADDRESS ALLOCATION - step 2 of the join sequence.
  *
@@ -1223,9 +1577,13 @@ static bool radio_local_address_used(const uint16_t *addresses,
  * ------------------------------------------------------------------------- */
 uint16_t Generate_Local_Adress(uint32_t global_address,
                                e32_t *radio,
-                               ftp_client_t *ftp)
+                               ftp_client_t *ftp,
+                               bool *address_was_remembered)
 {
-    if (radio == NULL || ftp == NULL)
+    if (address_was_remembered != NULL)
+        *address_was_remembered = false;
+
+    if (global_address == 0 || radio == NULL || ftp == NULL)
         return 0;
 
     neighbor_file_length = 0;
@@ -1261,10 +1619,13 @@ uint16_t Generate_Local_Adress(uint32_t global_address,
                                  sequence++))
             return 0;
 
+        uint16_t e32_destination = neighbors[i].local_address == 0
+                                       ? 0xFFFFu
+                                       : neighbors[i].local_address;
         if (!radio_send_packet(radio,
-                       &request,
-                       neighbors[i].local_address,
-                       0))
+                               &request,
+                               e32_destination,
+                               0))
             printf("Failed to request connections from %08lX\n",
                    (unsigned long)neighbors[i].global_address);
     }
@@ -1276,12 +1637,22 @@ uint16_t Generate_Local_Adress(uint32_t global_address,
      * from the wire, so a malformed packet is simply ignored. */
     uint16_t received_local_addresses[64];
     size_t received_count = 0;
+    uint16_t remembered_local_address = 0;
+    bool remembered_address_conflict = false;
 
     /* The direct neighbours' addresses arrive in the PONGs and must be
      * reserved even if their own neighbour ledgers are empty. */
     for (uint8_t i = 0; i < neighbor_count; ++i)
     {
         uint16_t local_address = neighbors[i].local_address;
+        if (neighbors[i].global_address == global_address)
+        {
+            if (local_address >= 1 &&
+                local_address <= RADIO_LOCAL_ADDRESS_MAX)
+                remembered_local_address = local_address;
+            continue;
+        }
+
         if (local_address != 0 &&
             !radio_local_address_used(received_local_addresses,
                                       received_count,
@@ -1299,29 +1670,65 @@ uint16_t Generate_Local_Adress(uint32_t global_address,
     while (!time_reached(timeout))
     {
         radio_packet_t response;
-        if (radio_receive_packet(radio, &response) &&
-            response.command == RADIO_CMD_DATA &&
-            response.destination == global_address &&
-            response.length > 0 &&
-            response.length <= RADIO_CONNECTIONS_PER_PACKET *
-                               RADIO_CONNECTION_RECORD_SIZE &&
-            response.length % RADIO_CONNECTION_RECORD_SIZE == 0)
+        if (radio_receive_packet(radio, &response))
         {
-            /* Walk the payload as 6-byte records: [global:4][local:2]. */
-            for (uint16_t offset = 0;
-                 offset < response.length && received_count < 64;
-                 offset += RADIO_CONNECTION_RECORD_SIZE)
-            {
-                uint16_t local_address =
-                    radio_read_local_address_in_record(&response.data[offset]);
+            bool expected_response =
+                response.command == RADIO_CMD_DATA &&
+                response.destination == global_address &&
+                response.length > 0 &&
+                response.length <= RADIO_CONNECTIONS_PER_PACKET *
+                                   RADIO_CONNECTION_RECORD_SIZE &&
+                response.length % RADIO_CONNECTION_RECORD_SIZE == 0;
 
-                /* De-duplicate: the same neighbour appears in several lists. */
-                if (!radio_local_address_used(received_local_addresses,
-                                               received_count,
-                                               local_address))
+            if (expected_response)
+            {
+                expected_response = false;
+                for (uint8_t i = 0; i < neighbor_count; ++i)
                 {
-                    received_local_addresses[received_count++] =
-                        local_address;
+                    if (response.source == neighbors[i].global_address &&
+                        response.sequence == (uint16_t)(i + 1u))
+                    {
+                        expected_response = true;
+                        break;
+                    }
+                }
+            }
+
+            if (expected_response)
+            {
+                /* Walk the payload as 6-byte records: [global:4][local:2]. */
+                for (uint16_t offset = 0;
+                     offset < response.length;
+                     offset += RADIO_CONNECTION_RECORD_SIZE)
+                {
+                    uint32_t neighbor_global_address =
+                        radio_read_u32_be(&response.data[offset]);
+                    uint16_t local_address =
+                        radio_read_local_address_in_record(&response.data[offset]);
+
+                    if (local_address == 0 ||
+                        local_address > RADIO_LOCAL_ADDRESS_MAX)
+                        continue;
+
+                    if (neighbor_global_address == global_address)
+                    {
+                        if (remembered_local_address == 0)
+                            remembered_local_address = local_address;
+                        else if (remembered_local_address != local_address)
+                            remembered_address_conflict = true;
+                        continue;
+                    }
+
+                    /* De-duplicate: the same neighbour appears in several lists. */
+                    if (received_count < sizeof(received_local_addresses) /
+                                            sizeof(received_local_addresses[0]) &&
+                        !radio_local_address_used(received_local_addresses,
+                                                  received_count,
+                                                  local_address))
+                    {
+                        received_local_addresses[received_count++] =
+                            local_address;
+                    }
                 }
             }
         }
@@ -1329,17 +1736,35 @@ uint16_t Generate_Local_Adress(uint32_t global_address,
         sleep_ms(1);
     }
 
-    /* Phase 3 - choose the first free address. Starting at 1 gives an
-     * isolated node address 1 and the next node address 2. 0 means unused. */
-    uint16_t candidate = 1;
-    for (uint32_t attempts = 0; attempts < UINT16_MAX; ++attempts)
+    /* A neighbour's ledger records the address this node previously claimed.
+     * Reuse it after reboot if no other node now claims the same address. */
+    if (remembered_local_address != 0 &&
+        !remembered_address_conflict &&
+        !radio_local_address_used(received_local_addresses,
+                                  received_count,
+                                  remembered_local_address))
+    {
+        if (address_was_remembered != NULL)
+            *address_was_remembered = true;
+        return remembered_local_address;
+    }
+
+    /* Start from a compact address derived from our stable global identity.
+     * This avoids assigning every node address 1 when neighbor addresses are
+     * unknown, without spreading normal assignments across the full 16-bit
+     * radio address space. Zero and 0xFFFF remain reserved. */
+    uint16_t candidate =
+        (uint16_t)(global_address % RADIO_LOCAL_ADDRESS_MAX) + 1u;
+    for (uint16_t attempts = 0; attempts < RADIO_LOCAL_ADDRESS_MAX; ++attempts)
     {
         if (!radio_local_address_used(received_local_addresses,
                                        received_count,
                                        candidate))
             return candidate;
 
-        candidate = candidate == UINT16_MAX ? 1u : (uint16_t)(candidate + 1u);
+        candidate = candidate == RADIO_LOCAL_ADDRESS_MAX
+                        ? 1u
+                        : (uint16_t)(candidate + 1u);
     }
 
     return 0;
@@ -1439,8 +1864,7 @@ bool Request_Global_Connections(uint32_t global_address,
         return false;
     }
 
-    static uint16_t sequence;
-    ++sequence;
+    uint16_t sequence = radio_next_join_sequence();
 
     radio_packet_t request;
     if (!radio_packet_create(&request,
@@ -1456,53 +1880,91 @@ bool Request_Global_Connections(uint32_t global_address,
         return false;
     }
 
-    /* Reassembly of a chunked file. Each chunk says 'the file is N bytes
-     * long, this piece starts at offset M'. Accepting a chunk only when
-     * M equals what we have so far is what makes out-of-order or duplicated
-     * chunks harmless, and lets us stop as soon as the file is complete. */
+    /* Reassemble one acknowledged fragment at a time. */
     global_connections_file_length = 0;
     absolute_time_t timeout = make_timeout_time_ms(
         RADIO_GLOBAL_CONNECTIONS_RESPONSE_TIMEOUT_MS);
     uint32_t expected_length = 0;
+    uint32_t expected_crc = 0;
+    bool acknowledged = false;
 
-    while (!time_reached(timeout))
+    while (!time_reached(timeout) &&
+           (!acknowledged ||
+            expected_length == 0 ||
+            global_connections_file_length != expected_length))
     {
         radio_packet_t response;
-        if (radio_receive_packet(radio, &response) &&
-            response.command == RADIO_CMD_SEND_GLOBAL_CONNECTIONS &&
-            response.destination == global_address &&
-            response.source == oldest.global_address &&
-            response.sequence >= sequence &&
-            response.length >= RADIO_GLOBAL_CONNECTIONS_CHUNK_HEADER_SIZE)
+        if (radio_receive_packet(radio, &response))
         {
-            uint32_t total_length = radio_read_u32_be(response.data);
-            uint32_t offset = radio_read_u32_be(&response.data[4]);
-            uint16_t chunk_length = (uint16_t)(response.length -
-                                               RADIO_GLOBAL_CONNECTIONS_CHUNK_HEADER_SIZE);
-
-            /* Every condition here is a rejection of a possible corruption:
-             * too big for RAM, not a whole number of rows, not the piece we
-             * expect next, bigger than one frame, or past the declared end. */
-            if (total_length <= sizeof(global_connections_file) &&
-                total_length % RADIO_GLOBAL_CONNECTIONS_ROW_SIZE == 0 &&
-                offset == global_connections_file_length &&
-                chunk_length <= RADIO_GLOBAL_CONNECTIONS_CHUNK_SIZE &&
-                offset + chunk_length <= total_length)
+            if (radio_ack_matches(&response,
+                                  global_address,
+                                  oldest.global_address,
+                                  sequence))
             {
-                /* The first accepted chunk fixes the target size; every later
-                 * chunk must agree with it or it is discarded. */
-                if (expected_length == 0)
-                    expected_length = total_length;
+                acknowledged = true;
+            }
+            else if (response.command == RADIO_CMD_SEND_GLOBAL_CONNECTIONS &&
+                     (response.flags & RADIO_FLAG_FRAGMENT) != 0 &&
+                     response.destination == global_address &&
+                     response.source == oldest.global_address &&
+                     response.length > RADIO_GLOBAL_CONNECTIONS_CHUNK_HEADER_SIZE &&
+                     response.length <=
+                         RADIO_GLOBAL_CONNECTIONS_CHUNK_HEADER_SIZE +
+                         RADIO_GLOBAL_CONNECTIONS_CHUNK_DATA_SIZE)
+            {
+                uint32_t total_length =
+                    radio_read_u16_be_value(response.data);
+                uint32_t offset =
+                    radio_read_u16_be_value(&response.data[2]);
+                uint32_t file_crc = radio_read_u32_be(&response.data[4]);
+                uint16_t chunk_length = (uint16_t)(response.length -
+                    RADIO_GLOBAL_CONNECTIONS_CHUNK_HEADER_SIZE);
+                bool valid_fragment =
+                    total_length > 0 &&
+                    total_length <= sizeof(global_connections_file) &&
+                    total_length % RADIO_GLOBAL_CONNECTIONS_ROW_SIZE == 0 &&
+                    chunk_length <= RADIO_GLOBAL_CONNECTIONS_CHUNK_DATA_SIZE &&
+                    offset + chunk_length <= total_length &&
+                    (expected_length == 0 ||
+                     (expected_length == total_length &&
+                      expected_crc == file_crc));
 
-                if (total_length == expected_length)
+                bool new_fragment =
+                    valid_fragment &&
+                    offset == global_connections_file_length;
+                if (new_fragment)
                 {
+                    if (expected_length == 0)
+                    {
+                        expected_length = total_length;
+                        expected_crc = file_crc;
+                    }
+
                     memcpy(&global_connections_file[offset],
                            &response.data[RADIO_GLOBAL_CONNECTIONS_CHUNK_HEADER_SIZE],
                            chunk_length);
                     global_connections_file_length += chunk_length;
+                }
 
-                    if (global_connections_file_length == expected_length)
-                        break;
+                bool duplicate_fragment =
+                    valid_fragment &&
+                    !new_fragment &&
+                    offset < global_connections_file_length &&
+                    offset + chunk_length <= global_connections_file_length &&
+                    memcmp(&global_connections_file[offset],
+                           &response.data[RADIO_GLOBAL_CONNECTIONS_CHUNK_HEADER_SIZE],
+                           chunk_length) == 0;
+
+                if ((new_fragment || duplicate_fragment) &&
+                    !radio_send_direct_ack(global_address,
+                                           oldest.global_address,
+                                           oldest.local_address,
+                                           response.sequence,
+                                           radio))
+                {
+                    printf("Could not acknowledge global connections fragment %u\n",
+                           (unsigned int)response.sequence);
+                    break;
                 }
             }
         }
@@ -1510,10 +1972,13 @@ bool Request_Global_Connections(uint32_t global_address,
         sleep_ms(1);
     }
 
-    if (expected_length == 0 ||
-        global_connections_file_length != expected_length)
+    if (!acknowledged ||
+        expected_length == 0 ||
+        global_connections_file_length != expected_length ||
+        radio_crc32(global_connections_file,
+                    global_connections_file_length) != expected_crc)
     {
-        printf("Global connections response timed out or was invalid\n");
+        printf("Global connections response or acknowledgement timed out/was invalid\n");
         return false;
     }
 
@@ -1592,45 +2057,73 @@ bool Respond_To_Global_Connections_Request(uint32_t global_address,
         return false;
     }
 
-    /* Stream the file out in RADIO_MAX_DATA-sized pieces. The sequence number
-     * is incremented per chunk so the receiver can see progress and reject a
-     * chunk that belongs to a different request. */
-    uint16_t chunk_sequence = request->sequence;
-    for (uint32_t offset = 0;
+    /* Send radio-sized chunks and wait for each chunk's ACK before advancing. */
+    uint32_t file_crc = radio_crc32(global_connections_file,
+                                    global_connections_file_length);
+    if (e32_destination == 0)
+        e32_destination = 0xFFFFu;
+    for (uint16_t offset = 0;
          offset < global_connections_file_length;
          offset += RADIO_GLOBAL_CONNECTIONS_CHUNK_SIZE)
     {
-        uint32_t remaining = (uint32_t)global_connections_file_length - offset;
+        uint16_t remaining =
+            (uint16_t)(global_connections_file_length - offset);
         uint16_t chunk_length = (uint16_t)(remaining >
                                            RADIO_GLOBAL_CONNECTIONS_CHUNK_SIZE
                                                ? RADIO_GLOBAL_CONNECTIONS_CHUNK_SIZE
                                                : remaining);
-        uint8_t response_data[RADIO_MAX_DATA];
-        radio_write_u32_be(response_data, (uint32_t)global_connections_file_length);
-        radio_write_u32_be(&response_data[4], offset);
+        uint8_t response_data[RADIO_GLOBAL_CONNECTIONS_CHUNK_HEADER_SIZE +
+                              RADIO_GLOBAL_CONNECTIONS_CHUNK_DATA_SIZE];
+        radio_write_u16_be(response_data,
+                           (uint16_t)global_connections_file_length);
+        radio_write_u16_be(&response_data[2], offset);
+        radio_write_u32_be(&response_data[4], file_crc);
         memcpy(&response_data[RADIO_GLOBAL_CONNECTIONS_CHUNK_HEADER_SIZE],
                &global_connections_file[offset],
                chunk_length);
 
+        uint16_t chunk_sequence = radio_next_join_sequence();
         radio_packet_t response;
         if (!radio_packet_create(&response,
                                  global_address,
                                  request->source,
                                  RADIO_CMD_SEND_GLOBAL_CONNECTIONS,
-                                 0,
-                                 chunk_sequence++) ||
+                                 RADIO_FLAG_ACK_REQUEST | RADIO_FLAG_FRAGMENT,
+                                 chunk_sequence) ||
             !radio_packet_set_data(&response,
                                    response_data,
                                    (uint16_t)(RADIO_GLOBAL_CONNECTIONS_CHUNK_HEADER_SIZE +
-                                              chunk_length)) ||
-            !radio_send_packet(radio, &response, e32_destination, 0))
+                                              chunk_length)))
         {
             printf("Failed to send global connections chunk\n");
             return false;
         }
+
+        bool chunk_acknowledged = false;
+        for (uint8_t attempt = 0;
+             attempt < RADIO_RSA_RELAY_FRAGMENT_RETRIES &&
+             !chunk_acknowledged;
+             ++attempt)
+        {
+            if (!radio_send_packet(radio, &response, e32_destination, 0))
+                continue;
+
+            chunk_acknowledged =
+                radio_wait_for_rsa_fragment_ack(radio,
+                                                global_address,
+                                                request->source,
+                                                chunk_sequence);
+        }
+
+        if (!chunk_acknowledged)
+        {
+            printf("Global connections fragment at offset %u was not acknowledged\n",
+                   (unsigned int)offset);
+            return false;
+        }
     }
 
-    return true;
+    return radio_send_request_ack(global_address, radio, request);
 }
 
 
@@ -1683,7 +2176,6 @@ bool Request_Global_RSA_Keys(uint32_t global_address,
 
     /* Try each neighbour in turn; the inner loop retries the same neighbour,
      * which covers a lost or corrupted transmission. */
-    static uint16_t sequence;
     for (uint8_t neighbor_index = 0;
          neighbor_index < neighbor_count;
          ++neighbor_index)
@@ -1696,7 +2188,7 @@ bool Request_Global_RSA_Keys(uint32_t global_address,
              attempt < RADIO_GLOBAL_RSA_KEYS_ATTEMPTS_PER_NEIGHBOR;
              ++attempt)
         {
-            ++sequence;
+            uint16_t sequence = radio_next_join_sequence();
             radio_packet_t request;
             if (!radio_packet_create(&request,
                                      global_address,
@@ -1712,49 +2204,90 @@ bool Request_Global_RSA_Keys(uint32_t global_address,
             }
 
             global_rsa_keys_file_length = 0;
+            global_rsa_keys_file_overflow = false;
             uint32_t expected_length = 0;
             uint32_t expected_crc = 0;
+            bool request_acknowledged = false;
             absolute_time_t timeout = make_timeout_time_ms(
                 RADIO_GLOBAL_RSA_KEYS_RESPONSE_TIMEOUT_MS);
 
-            while (!time_reached(timeout))
+            while (!time_reached(timeout) &&
+                   (!request_acknowledged ||
+                    expected_length == 0 ||
+                    global_rsa_keys_file_length != expected_length))
             {
                 radio_packet_t response;
-                if (radio_receive_packet(radio, &response) &&
-                    response.command == RADIO_CMD_SEND_GLOBAL_RSA_KEYS &&
-                    response.destination == global_address &&
-                    response.source == provider->global_address &&
-                    response.sequence == sequence &&
-                    response.length > RADIO_GLOBAL_RSA_KEYS_CHUNK_HEADER_SIZE)
+                if (radio_receive_packet(radio, &response))
                 {
-                    uint32_t total_length = radio_read_u32_be(response.data);
-                    uint32_t offset = radio_read_u32_be(&response.data[4]);
-                    uint32_t file_crc = radio_read_u32_be(&response.data[8]);
-                    uint16_t chunk_length = (uint16_t)(response.length -
-                        RADIO_GLOBAL_RSA_KEYS_CHUNK_HEADER_SIZE);
-
-                    if (total_length > 0 &&
-                        total_length <= sizeof(global_rsa_keys_file) &&
-                        offset == global_rsa_keys_file_length &&
-                        chunk_length <= RADIO_GLOBAL_RSA_KEYS_CHUNK_SIZE &&
-                        offset + chunk_length <= total_length &&
-                        (expected_length == 0 ||
-                         (expected_length == total_length &&
-                          expected_crc == file_crc)))
+                    if (radio_ack_matches(&response,
+                                          global_address,
+                                          provider->global_address,
+                                          sequence))
                     {
-                        if (expected_length == 0)
+                        request_acknowledged = true;
+                    }
+                    else if (response.command == RADIO_CMD_SEND_GLOBAL_RSA_KEYS &&
+                             (response.flags & RADIO_FLAG_FRAGMENT) != 0 &&
+                             response.destination == global_address &&
+                             response.source == provider->global_address &&
+                             response.length > RADIO_GLOBAL_RSA_KEYS_CHUNK_HEADER_SIZE &&
+                             response.length <=
+                                 RADIO_GLOBAL_RSA_KEYS_CHUNK_HEADER_SIZE +
+                                 RADIO_GLOBAL_RSA_KEYS_CHUNK_DATA_SIZE)
+                    {
+                        uint32_t total_length =
+                            radio_read_u16_be_value(response.data);
+                        uint32_t offset =
+                            radio_read_u16_be_value(&response.data[2]);
+                        uint32_t file_crc = radio_read_u32_be(&response.data[4]);
+                        uint16_t chunk_length = (uint16_t)(response.length -
+                            RADIO_GLOBAL_RSA_KEYS_CHUNK_HEADER_SIZE);
+                        bool valid_fragment =
+                            total_length > 0 &&
+                            total_length <= sizeof(global_rsa_keys_file) &&
+                            total_length % RADIO_RSA_KEY_ROW_SIZE == 0 &&
+                            chunk_length <= RADIO_GLOBAL_RSA_KEYS_CHUNK_DATA_SIZE &&
+                            offset + chunk_length <= total_length &&
+                            (expected_length == 0 ||
+                             (expected_length == total_length &&
+                              expected_crc == file_crc));
+
+                        bool new_fragment =
+                            valid_fragment &&
+                            offset == global_rsa_keys_file_length;
+                        if (new_fragment)
                         {
-                            expected_length = total_length;
-                            expected_crc = file_crc;
+                            if (expected_length == 0)
+                            {
+                                expected_length = total_length;
+                                expected_crc = file_crc;
+                            }
+
+                            memcpy(&global_rsa_keys_file[offset],
+                                   &response.data[RADIO_GLOBAL_RSA_KEYS_CHUNK_HEADER_SIZE],
+                                   chunk_length);
+                            global_rsa_keys_file_length += chunk_length;
                         }
 
-                        memcpy(&global_rsa_keys_file[offset],
-                               &response.data[RADIO_GLOBAL_RSA_KEYS_CHUNK_HEADER_SIZE],
-                               chunk_length);
-                        global_rsa_keys_file_length += chunk_length;
-
-                        if (global_rsa_keys_file_length == expected_length)
+                        bool duplicate_fragment =
+                            valid_fragment &&
+                            !new_fragment &&
+                            offset < global_rsa_keys_file_length &&
+                            offset + chunk_length <= global_rsa_keys_file_length &&
+                            memcmp(&global_rsa_keys_file[offset],
+                                   &response.data[RADIO_GLOBAL_RSA_KEYS_CHUNK_HEADER_SIZE],
+                                   chunk_length) == 0;
+                        if ((new_fragment || duplicate_fragment) &&
+                            !radio_send_direct_ack(global_address,
+                                                   provider->global_address,
+                                                   provider->local_address,
+                                                   response.sequence,
+                                                   radio))
+                        {
+                            printf("Could not acknowledge RSA ledger fragment %u\n",
+                                   (unsigned int)response.sequence);
                             break;
+                        }
                     }
                 }
 
@@ -1764,13 +2297,22 @@ bool Request_Global_RSA_Keys(uint32_t global_address,
             /* Three independent checks: the declared size was reached, nothing
              * was dropped, and the CRC the sender advertised matches. Only
              * then is the ledger safe to store. */
-            bool complete = expected_length > 0 &&
+            bool complete = request_acknowledged &&
+                            expected_length > 0 &&
                             global_rsa_keys_file_length == expected_length &&
                             radio_crc32(global_rsa_keys_file,
                                         global_rsa_keys_file_length) == expected_crc;
             if (!complete)
             {
                 printf("RSA key file from %08lX was incomplete or corrupted; retrying\n",
+                       (unsigned long)provider->global_address);
+                continue;
+            }
+
+            if (!radio_normalize_rsa_key_ledger() ||
+                global_rsa_keys_file_length == 0)
+            {
+                printf("RSA key file from %08lX has an invalid row format\n",
                        (unsigned long)provider->global_address);
                 continue;
             }
@@ -1811,10 +2353,96 @@ bool Request_Global_RSA_Keys(uint32_t global_address,
     return false;
 }
 
+static bool radio_send_global_rsa_key_ledger(uint32_t global_address,
+                                             uint32_t requester_address,
+                                             uint16_t requester_local_address,
+                                             uint16_t request_sequence,
+                                             const uint8_t *ledger,
+                                             size_t ledger_length,
+                                             uint32_t ledger_crc,
+                                             e32_t *radio)
+{
+    if (ledger == NULL || radio == NULL || ledger_length == 0 ||
+        ledger_length > UINT16_MAX)
+        return false;
 
-/* Serving side of the key-ledger transfer. Note the CRC is computed once over
- * the whole file and repeated in every chunk header - the receiver only needs
- * it once, but repeating it makes a truncated stream detectable. */
+    uint16_t e32_destination = requester_local_address == 0
+                                   ? 0xFFFFu
+                                   : requester_local_address;
+    for (uint16_t offset = 0; offset < ledger_length;)
+    {
+        uint16_t fragment_length = (uint16_t)(ledger_length - offset >
+                                                       RADIO_GLOBAL_RSA_KEYS_CHUNK_DATA_SIZE
+                                                   ? RADIO_GLOBAL_RSA_KEYS_CHUNK_DATA_SIZE
+                                                   : ledger_length - offset);
+        uint8_t payload[RADIO_GLOBAL_RSA_KEYS_CHUNK_HEADER_SIZE +
+                        RADIO_GLOBAL_RSA_KEYS_CHUNK_DATA_SIZE];
+        radio_write_u16_be(payload, (uint16_t)ledger_length);
+        radio_write_u16_be(&payload[2], offset);
+        radio_write_u32_be(&payload[4], ledger_crc);
+        memcpy(&payload[RADIO_GLOBAL_RSA_KEYS_CHUNK_HEADER_SIZE],
+               &ledger[offset],
+               fragment_length);
+
+        uint16_t fragment_sequence = radio_next_join_sequence();
+        radio_packet_t fragment;
+        if (!radio_packet_create(&fragment,
+                                 global_address,
+                                 requester_address,
+                                 RADIO_CMD_SEND_GLOBAL_RSA_KEYS,
+                                 RADIO_FLAG_ACK_REQUEST | RADIO_FLAG_FRAGMENT,
+                                 fragment_sequence) ||
+            !radio_packet_set_data(
+                &fragment,
+                payload,
+                (uint16_t)(RADIO_GLOBAL_RSA_KEYS_CHUNK_HEADER_SIZE +
+                           fragment_length)))
+            return false;
+
+        bool acknowledged = false;
+        for (uint8_t attempt = 0;
+             attempt < RADIO_RSA_RELAY_FRAGMENT_RETRIES && !acknowledged;
+             ++attempt)
+        {
+            if (!radio_send_packet(radio, &fragment, e32_destination, 0))
+                continue;
+
+            acknowledged = radio_wait_for_rsa_fragment_ack(radio,
+                                                             global_address,
+                                                             requester_address,
+                                                             fragment_sequence);
+        }
+
+        if (!acknowledged)
+        {
+            printf("Global RSA ledger fragment at offset %u was not acknowledged\n",
+                   (unsigned int)offset);
+            return false;
+        }
+
+        offset = (uint16_t)(offset + fragment_length);
+    }
+
+    radio_packet_t acknowledgement;
+    if (!radio_packet_create(&acknowledgement,
+                             global_address,
+                             requester_address,
+                             RADIO_CMD_ACK,
+                             RADIO_FLAG_ACK,
+                             request_sequence) ||
+        !radio_send_packet(radio, &acknowledgement, e32_destination, 0))
+    {
+        printf("Global RSA ledger was sent, but request acknowledgement failed\n");
+        return false;
+    }
+
+    return true;
+}
+
+
+/* Serving side of the key-ledger transfer. Each small fragment carries the
+ * total length, offset and whole-ledger CRC, and is acknowledged before the
+ * next fragment is sent. */
 bool Respond_To_Global_RSA_Keys_Request(uint32_t global_address,
                                         e32_t *radio,
                                         ftp_client_t *ftp,
@@ -1829,8 +2457,9 @@ bool Respond_To_Global_RSA_Keys_Request(uint32_t global_address,
     if (!ftp_download(ftp,
                       RADIO_GLOBAL_RSA_KEYS_FILE,
                       radio_global_rsa_keys_file_cb) ||
-        global_rsa_keys_file_overflow ||
-        global_rsa_keys_file_length == 0)
+        !radio_normalize_rsa_key_ledger() ||
+        global_rsa_keys_file_length == 0 ||
+        global_rsa_keys_file_length % RADIO_RSA_KEY_ROW_SIZE != 0)
     {
         printf("FTP %s download failed or is empty/too large\n",
                RADIO_GLOBAL_RSA_KEYS_FILE);
@@ -1872,47 +2501,17 @@ bool Respond_To_Global_RSA_Keys_Request(uint32_t global_address,
         return false;
     }
 
-    /* Chunked send, same geometry as the graph transfer above. */
+    /* Send radio-sized pieces and wait for an ACK for every one. */
     uint32_t file_crc = radio_crc32(global_rsa_keys_file,
                                     global_rsa_keys_file_length);
-    uint32_t offset = 0;
-    while (offset < global_rsa_keys_file_length)
-    {
-        uint32_t remaining = (uint32_t)global_rsa_keys_file_length - offset;
-        uint16_t chunk_length = (uint16_t)(remaining >
-                                            RADIO_GLOBAL_RSA_KEYS_CHUNK_SIZE
-                                                ? RADIO_GLOBAL_RSA_KEYS_CHUNK_SIZE
-                                                : remaining);
-        uint8_t response_data[RADIO_MAX_DATA];
-        radio_write_u32_be(response_data,
-                           (uint32_t)global_rsa_keys_file_length);
-        radio_write_u32_be(&response_data[4], offset);
-        radio_write_u32_be(&response_data[8], file_crc);
-        memcpy(&response_data[RADIO_GLOBAL_RSA_KEYS_CHUNK_HEADER_SIZE],
-               &global_rsa_keys_file[offset],
-               chunk_length);
-
-        radio_packet_t response;
-        if (!radio_packet_create(&response,
-                                 global_address,
-                                 request->source,
-                                 RADIO_CMD_SEND_GLOBAL_RSA_KEYS,
-                                 0,
-                                 request->sequence) ||
-            !radio_packet_set_data(&response,
-                                   response_data,
-                                   (uint16_t)(RADIO_GLOBAL_RSA_KEYS_CHUNK_HEADER_SIZE +
-                                              chunk_length)) ||
-            !radio_send_packet(radio, &response, e32_destination, 0))
-        {
-            printf("Failed to send RSA key file chunk\n");
-            return false;
-        }
-
-        offset += chunk_length;
-    }
-
-    return true;
+    return radio_send_global_rsa_key_ledger(global_address,
+                                            request->source,
+                                            e32_destination,
+                                            request->sequence,
+                                            global_rsa_keys_file,
+                                            global_rsa_keys_file_length,
+                                            file_crc,
+                                            radio);
 }
 
 
@@ -2251,8 +2850,8 @@ bool Relay_New_Node(uint32_t global_address,
         }
     }
 
-    static uint16_t sequence;
-    bool sent = true;
+    uint16_t join_sequence = radio_next_join_sequence();
+    bool sent_any = false;
     for (uint8_t i = 0; i < neighbor_count; ++i)
     {
         radio_packet_t packet;
@@ -2261,7 +2860,7 @@ bool Relay_New_Node(uint32_t global_address,
                                  neighbors[i].global_address,
                                  RADIO_CMD_RELAY_NEW_NODE,
                                  RADIO_FLAG_ACK_REQUEST,
-                                 ++sequence) ||
+                                 join_sequence) ||
                         !radio_packet_set_data(&packet,
                                                                      node_record,
                                                                      sizeof(node_record)) ||
@@ -2269,11 +2868,17 @@ bool Relay_New_Node(uint32_t global_address,
         {
             printf("Failed to announce new node to %08lX\n",
                    (unsigned long)neighbors[i].global_address);
-            sent = false;
         }
+        else
+            sent_any = true;
     }
 
-    return sent;
+    return sent_any &&
+           radio_wait_for_any_neighbor_ack(radio,
+                                           global_address,
+                                           neighbors,
+                                           neighbor_count,
+                                           join_sequence);
 }
 
 
@@ -2367,7 +2972,7 @@ bool Respond_To_New_Node(uint32_t global_address,
      * have needed edge repair (done above) but re-broadcasting it would make
      * the wave infinite. */
     if (already_known)
-        return true;
+        return radio_send_request_ack(global_address, radio, request);
 
     neighbor_file_length = 0;
     neighbor_file_overflow = false;
@@ -2410,9 +3015,87 @@ bool Respond_To_New_Node(uint32_t global_address,
         }
     }
 
+    if (!radio_send_request_ack(global_address, radio, request))
+        return false;
+
     return sent;
 }
 
+
+/* Transmit one modulus as radio-sized frames. The owner is separate from the
+ * packet source so an intermediate relay can be acknowledged directly while
+ * preserving whose public key is being propagated. */
+static bool radio_send_rsa_key_fragments(uint32_t global_address,
+                                         uint32_t neighbor_address,
+                                         uint16_t neighbor_local_address,
+                                         uint32_t owner_address,
+                                         const uint8_t modulus[RADIO_RSA_PUBLIC_MODULUS_SIZE],
+                                         e32_t *radio)
+{
+    static uint16_t sequence;
+    uint16_t e32_destination = neighbor_local_address == 0
+                                   ? 0xFFFFu
+                                   : neighbor_local_address;
+
+    for (uint16_t offset = 0; offset < RADIO_RSA_PUBLIC_MODULUS_SIZE;)
+    {
+        uint8_t fragment_length =
+            (uint8_t)(RADIO_RSA_PUBLIC_MODULUS_SIZE - offset >
+                              RADIO_RSA_RELAY_FRAGMENT_DATA_SIZE
+                          ? RADIO_RSA_RELAY_FRAGMENT_DATA_SIZE
+                          : RADIO_RSA_PUBLIC_MODULUS_SIZE - offset);
+        uint16_t fragment_sequence = ++sequence;
+        uint8_t payload[RADIO_RSA_RELAY_FRAGMENT_HEADER_SIZE +
+                        RADIO_RSA_RELAY_FRAGMENT_DATA_SIZE];
+        radio_write_u32_be(payload, owner_address);
+        radio_write_u16_be(&payload[4], offset);
+        memcpy(&payload[RADIO_RSA_RELAY_FRAGMENT_HEADER_SIZE],
+               &modulus[offset],
+               fragment_length);
+
+        radio_packet_t packet;
+        if (!radio_packet_create(&packet,
+                                 global_address,
+                                 neighbor_address,
+                                 RADIO_CMD_RELAY_RSA_KEYS,
+                                 RADIO_FLAG_ACK_REQUEST | RADIO_FLAG_FRAGMENT,
+                                 fragment_sequence) ||
+            !radio_packet_set_data(&packet,
+                                   payload,
+                                   (uint16_t)(RADIO_RSA_RELAY_FRAGMENT_HEADER_SIZE +
+                                              fragment_length)))
+            return false;
+
+        bool acknowledged = false;
+        for (uint8_t attempt = 0;
+             attempt < RADIO_RSA_RELAY_FRAGMENT_RETRIES && !acknowledged;
+             ++attempt)
+        {
+            if (!radio_send_packet(radio,
+                                   &packet,
+                                   e32_destination,
+                                   0))
+                continue;
+
+            acknowledged = radio_wait_for_rsa_fragment_ack(radio,
+                                                             global_address,
+                                                             neighbor_address,
+                                                             fragment_sequence);
+        }
+
+        if (!acknowledged)
+        {
+            printf("RSA key fragment at offset %u was not acknowledged by %08lX\n",
+                   (unsigned int)offset,
+                   (unsigned long)neighbor_address);
+            return false;
+        }
+
+        offset = (uint16_t)(offset + fragment_length);
+    }
+
+    return true;
+}
 
 /* Publish our own public key. Called once per node; the relay form (below)
  * is what carries other nodes' keys across the mesh. */
@@ -2449,22 +3132,18 @@ bool Relay_RSA_Public_Key(uint32_t global_address,
     }
 
     /* Skip ourselves: our own copy of the ledger already has our key. */
-    static uint16_t sequence;
     bool sent = true;
     for (uint8_t i = 0; i < neighbor_count; ++i)
     {
         if (neighbors[i].global_address == global_address)
             continue;
 
-        radio_packet_t packet;
-        if (!radio_packet_create(&packet,
-                                 global_address,
-                                 neighbors[i].global_address,
-                                 RADIO_CMD_RELAY_RSA_KEYS,
-                                 RADIO_FLAG_ACK_REQUEST,
-                                 ++sequence) ||
-            !radio_packet_set_data(&packet, modulus, sizeof(modulus)) ||
-            !radio_send_packet(radio, &packet, neighbors[i].local_address, 0))
+        if (!radio_send_rsa_key_fragments(global_address,
+                                          neighbors[i].global_address,
+                                          neighbors[i].local_address,
+                                          global_address,
+                                          modulus,
+                                          radio))
         {
             printf("Failed to relay RSA public key to %08lX\n",
                    (unsigned long)neighbors[i].global_address);
@@ -2487,11 +3166,94 @@ bool Respond_To_RSA_Key_Relay(uint32_t global_address,
     if (radio == NULL || ftp == NULL || request == NULL ||
         request->command != RADIO_CMD_RELAY_RSA_KEYS ||
         request->source == 0 ||
-        request->length != RADIO_RSA_PUBLIC_MODULUS_SIZE ||
-        !radio_valid_rsa_public_modulus(request->data))
+        (request->flags & RADIO_FLAG_FRAGMENT) == 0 ||
+        request->length <= RADIO_RSA_RELAY_FRAGMENT_HEADER_SIZE)
         return false;
 
-    uint32_t owner_address = request->source;
+    uint32_t owner_address = radio_read_u32_be(request->data);
+    uint16_t offset = radio_read_u16_be_value(&request->data[4]);
+    uint16_t fragment_length =
+        (uint16_t)(request->length - RADIO_RSA_RELAY_FRAGMENT_HEADER_SIZE);
+    if (owner_address == 0 ||
+        fragment_length > RADIO_RSA_RELAY_FRAGMENT_DATA_SIZE ||
+        offset >= RADIO_RSA_PUBLIC_MODULUS_SIZE ||
+        (size_t)offset + fragment_length > RADIO_RSA_PUBLIC_MODULUS_SIZE)
+        return false;
+
+    /* A lost ACK causes the sender to repeat its last fragment. Accept an
+     * exact duplicate without appending it twice, so it can be acknowledged. */
+    if (rsa_relay_last_fragment_valid &&
+        request->source == rsa_relay_reassembly_sender &&
+        owner_address == rsa_relay_reassembly_owner &&
+        offset == rsa_relay_last_fragment_offset &&
+        fragment_length == rsa_relay_last_fragment_length &&
+        memcmp(&rsa_relay_reassembly[offset],
+               &request->data[RADIO_RSA_RELAY_FRAGMENT_HEADER_SIZE],
+               fragment_length) == 0)
+    {
+        radio_packet_t acknowledgement;
+        if (radio_packet_create(&acknowledgement,
+                                global_address,
+                                request->source,
+                                RADIO_CMD_ACK,
+                                RADIO_FLAG_ACK,
+                                request->sequence))
+            return radio_send_packet(radio, &acknowledgement, 0xFFFFu, 0);
+        return false;
+    }
+
+    if (offset == 0)
+    {
+        rsa_relay_reassembly_active = true;
+        rsa_relay_reassembly_owner = owner_address;
+        rsa_relay_reassembly_sender = request->source;
+        rsa_relay_reassembly_length = 0;
+        rsa_relay_last_fragment_valid = false;
+    }
+
+    if (!rsa_relay_reassembly_active ||
+        request->source != rsa_relay_reassembly_sender ||
+        owner_address != rsa_relay_reassembly_owner ||
+        offset != rsa_relay_reassembly_length)
+    {
+        rsa_relay_reassembly_active = false;
+        rsa_relay_reassembly_length = 0;
+        rsa_relay_last_fragment_valid = false;
+        return false;
+    }
+
+    memcpy(&rsa_relay_reassembly[offset],
+           &request->data[RADIO_RSA_RELAY_FRAGMENT_HEADER_SIZE],
+           fragment_length);
+    rsa_relay_last_fragment_offset = offset;
+    rsa_relay_last_fragment_length = (uint8_t)fragment_length;
+    rsa_relay_last_fragment_valid = true;
+    rsa_relay_reassembly_length =
+        (uint16_t)(rsa_relay_reassembly_length + fragment_length);
+
+    radio_packet_t acknowledgement;
+    if (!radio_packet_create(&acknowledgement,
+                             global_address,
+                             request->source,
+                             RADIO_CMD_ACK,
+                             RADIO_FLAG_ACK,
+                             request->sequence) ||
+        !radio_send_packet(radio, &acknowledgement, 0xFFFFu, 0))
+        return false;
+
+    if (rsa_relay_reassembly_length < RADIO_RSA_PUBLIC_MODULUS_SIZE)
+        return true;
+
+    if (rsa_relay_reassembly_length != RADIO_RSA_PUBLIC_MODULUS_SIZE ||
+        !radio_valid_rsa_public_modulus(rsa_relay_reassembly))
+    {
+        rsa_relay_reassembly_active = false;
+        rsa_relay_reassembly_length = 0;
+        printf("Received RSA public key fragments are invalid\n");
+        return false;
+    }
+
+    rsa_relay_reassembly_active = false;
 
     /* The originating node receives its own relay and already has the key. */
     if (owner_address == global_address)
@@ -2502,12 +3264,15 @@ bool Respond_To_RSA_Key_Relay(uint32_t global_address,
     if (!ftp_download(ftp,
                       RADIO_GLOBAL_RSA_KEYS_FILE,
                       radio_global_rsa_keys_file_cb) ||
-        global_rsa_keys_file_overflow ||
+    !radio_normalize_rsa_key_ledger() ||
         global_rsa_keys_file_length % RADIO_RSA_KEY_ROW_SIZE != 0)
     {
-        printf("FTP %s download failed or has an invalid row format\n",
-               RADIO_GLOBAL_RSA_KEYS_FILE);
-        return false;
+    printf("FTP %s download failed or has invalid row length (%u bytes; "
+           "expected a multiple of %u)\n",
+           RADIO_GLOBAL_RSA_KEYS_FILE,
+           (unsigned int)global_rsa_keys_file_length,
+           (unsigned int)RADIO_RSA_KEY_ROW_SIZE);
+    return false;
     }
 
     if (radio_rsa_key_address_saved(owner_address))
@@ -2524,7 +3289,7 @@ bool Respond_To_RSA_Key_Relay(uint32_t global_address,
     size_t row_offset = global_rsa_keys_file_length;
     radio_write_u32_be(&global_rsa_keys_file[row_offset], owner_address);
     memcpy(&global_rsa_keys_file[row_offset + sizeof(uint32_t)],
-           request->data,
+           rsa_relay_reassembly,
            RADIO_RSA_PUBLIC_MODULUS_SIZE);
     global_rsa_keys_file_length += RADIO_RSA_KEY_ROW_SIZE;
 
@@ -2555,7 +3320,6 @@ bool Respond_To_RSA_Key_Relay(uint32_t global_address,
         return false;
     }
 
-    static uint16_t sequence;
     bool sent = true;
     /* Relay to every neighbour except ourselves and except the key's owner:
      * the owner already holds its own key, so sending it back is pure waste.
@@ -2568,17 +3332,12 @@ bool Respond_To_RSA_Key_Relay(uint32_t global_address,
             neighbors[i].global_address == owner_address)
             continue;
 
-        radio_packet_t relay;
-        if (!radio_packet_create(&relay,
-                                 owner_address,
-                                 neighbors[i].global_address,
-                                 RADIO_CMD_RELAY_RSA_KEYS,
-                                 RADIO_FLAG_ACK_REQUEST,
-                                 ++sequence) ||
-            !radio_packet_set_data(&relay,
-                                   request->data,
-                                   RADIO_RSA_PUBLIC_MODULUS_SIZE) ||
-            !radio_send_packet(radio, &relay, neighbors[i].local_address, 0))
+        if (!radio_send_rsa_key_fragments(global_address,
+                                          neighbors[i].global_address,
+                                          neighbors[i].local_address,
+                                          owner_address,
+                                          rsa_relay_reassembly,
+                                          radio))
         {
             printf("Failed to forward RSA public key to %08lX\n",
                    (unsigned long)neighbors[i].global_address);
@@ -3474,67 +4233,39 @@ bool Find_Neighbors(uint32_t Global_Adress, e32_t *radio, ftp_client_t *ftp) {
 void Ping_Response(uint32_t Global_Adress,
                    uint16_t Local_Adress,
                    e32_t *radio,
-                   ftp_client_t *ftp,
                    radio_packet_t sender_packet)
 {
-    if (radio == NULL || ftp == NULL)
+    if (radio == NULL)
         return;
-
-    if (!radio_download_neighbor_file_or_empty(ftp))
-    {
-        printf("local_neighbors.txt is unreadable; PONG not sent\n");
-        return;
-    }
-
-    radio_neighbor_t neighbors[RADIO_NEIGHBOR_COUNT_MAX];
-    uint8_t neighbor_count = 0;
-    if (!radio_parse_neighbor_file(neighbors, &neighbor_count) &&
-        neighbor_file_length != 0)
-    {
-        printf("No valid neighbors in local_neighbors.txt\n");
-        return;
-    }
-
-    /* Refuse to answer when our own list is already full: adding this node
-     * would be impossible to record, so a half-tracked neighbour is worse
-     * than an undiscovered one. */
-    if (neighbor_count >= RADIO_NEIGHBOR_COUNT_MAX)
-    {
-        printf("Neighbor limit reached; PONG not sent\n");
-        return;
-    }
 
     radio_packet_t pong_packet;
 
-    radio_packet_create(
-        &pong_packet,
-        sender_packet.source,        // Send PONG back to whoever pinged us
-        Global_Adress,              // Our global address
-        RADIO_CMD_PONG,
-        0,
-        sender_packet.sequence      // Match the ping sequence
-    );
+    if (!radio_packet_create(&pong_packet,
+                             Global_Adress,
+                             sender_packet.source,
+                             RADIO_CMD_PONG,
+                             0,
+                             sender_packet.sequence))
+    {
+        printf("[RADIO] Could not create PONG\n");
+        return;
+    }
 
     /* The payload is our 16-bit radio address, big-endian, 2 bytes. */
     uint8_t pong_data[2];
+    uint16_t advertised_local_address =
+        Local_Adress <= RADIO_LOCAL_ADDRESS_MAX ? Local_Adress : 0;
+    if (advertised_local_address == 0 && Local_Adress != 0)
+        printf("[RADIO] Local address %u is outside 1..%u; advertising unknown\n",
+               (unsigned int)Local_Adress,
+               (unsigned int)RADIO_LOCAL_ADDRESS_MAX);
+    radio_write_u16_be(pong_data, advertised_local_address);
 
-    pong_data[0] = (Local_Adress >> 8) & 0xFF;
-    pong_data[1] = Local_Adress & 0xFF;
-
-    radio_packet_set_data(
-        &pong_packet,
-        pong_data,
-        2
-    );
-
-
-    radio_send_packet(
-        radio,
-        &pong_packet,
-        0xFFFF,
-        0
-    );
-};
+    if (!radio_packet_set_data(&pong_packet, pong_data, sizeof(pong_data)) ||
+        !radio_send_packet(radio, &pong_packet, 0xFFFFu, 0))
+        printf("[RADIO] Could not send PONG to %08lX\n",
+               (unsigned long)sender_packet.source);
+}
 
 
 /* Step 3 of the join sequence: publish the local address we chose. Without
@@ -3567,26 +4298,42 @@ bool Send_Local_Adress_To_Neighbors(uint32_t global_address,
     uint8_t address_data[2];
     radio_write_u16_be(address_data, local_address);
 
-    bool sent = true;
+    uint16_t address_sequence = radio_next_join_sequence();
+    bool sent_any = false;
     for (uint8_t i = 0; i < neighbor_count; ++i)
     {
+        /* A fresh node may have answered the discovery PING before it has
+         * been assigned a local address. Its PONG therefore records address
+         * zero, which cannot be used for a fixed-address transmission. Use
+         * the E32 broadcast for this one bootstrap announcement so that node
+         * can record our newly assigned address. */
+        uint16_t e32_destination = neighbors[i].local_address == 0
+                                       ? 0xFFFFu
+                                       : neighbors[i].local_address;
+
         radio_packet_t packet;
         if (!radio_packet_create(&packet,
                                  global_address,
                                  neighbors[i].global_address,
                                  RADIO_CMD_SEND_LOCAL_ADRESS,
                                  RADIO_FLAG_ACK_REQUEST,
-                                 (uint16_t)(i + 1)) ||
+                                 address_sequence) ||
             !radio_packet_set_data(&packet, address_data, sizeof(address_data)) ||
-            !radio_send_packet(radio, &packet, neighbors[i].local_address, 0))
+            !radio_send_packet(radio, &packet, e32_destination, 0))
         {
             printf("Failed to send local address to %08lX\n",
                    (unsigned long)neighbors[i].global_address);
-            sent = false;
         }
+        else
+            sent_any = true;
     }
 
-    return sent;
+    return sent_any &&
+           radio_wait_for_any_neighbor_ack(radio,
+                                           global_address,
+                                           neighbors,
+                                           neighbor_count,
+                                           address_sequence);
 }
 
 /* Used when a node is being removed from the mesh: tell every neighbour to
@@ -3653,13 +4400,22 @@ bool Respond_To_Local_Address(uint32_t global_address,
                               ftp_client_t *ftp,
                               const radio_packet_t *request)
 {
-    if (radio == NULL || ftp == NULL || request == NULL ||
+    if (global_address == 0 || radio == NULL || ftp == NULL || request == NULL ||
         request->command != RADIO_CMD_SEND_LOCAL_ADRESS ||
+        request->source == 0 ||
+        request->source == global_address ||
+        request->destination != global_address ||
         request->length != sizeof(uint16_t))
         return false;
 
     uint16_t local_address = (uint16_t)(((uint16_t)request->data[0] << 8) |
                                         request->data[1]);
+    if (local_address == 0 || local_address > RADIO_LOCAL_ADDRESS_MAX)
+    {
+        printf("Invalid neighbor radio address %u; not stored\n",
+               (unsigned int)local_address);
+        return false;
+    }
 
     if (!radio_download_neighbor_file_or_empty(ftp))
     {
@@ -3676,6 +4432,9 @@ bool Respond_To_Local_Address(uint32_t global_address,
     {
         if (neighbors[i].global_address == request->source)
         {
+            if (neighbors[i].local_address == local_address)
+                return radio_send_request_ack(global_address, radio, request);
+
             neighbors[i].local_address = local_address;
             goto upload_neighbors;
         }
@@ -3712,10 +4471,13 @@ upload_neighbors:
             output_length += (size_t)written;
         }
 
-        return ftp_upload(ftp,
-                          "local_neighbors.txt",
-                          output,
-                          (uint32_t)output_length);
+        if (!ftp_upload(ftp,
+                        "local_neighbors.txt",
+                        output,
+                        (uint32_t)output_length))
+            return false;
+
+        return radio_send_request_ack(global_address, radio, request);
     }
 }
 
