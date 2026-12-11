@@ -191,6 +191,23 @@
             line-height: 1.6;
         }
 
+        .action input {
+            width: 100%;
+            margin-bottom: 10px;
+            padding: 10px;
+            background: var(--black);
+            border: 1px solid var(--border);
+            color: var(--text);
+            font: inherit;
+        }
+
+        .action output {
+            display: block;
+            min-height: 1.5em;
+            margin-top: 10px;
+            color: var(--gold-light);
+        }
+
         .action button {
             width: 100%;
             padding: 12px 16px;
@@ -198,7 +215,11 @@
             border: 1px solid var(--gold);
             color: var(--gold-light);
             font: inherit;
-            cursor: not-allowed;
+            cursor: pointer;
+        }
+
+        .action button:disabled {
+            cursor: wait;
             opacity: 0.65;
         }
 
@@ -306,6 +327,18 @@
                             <p>Generate a new RSA key pair for this node.</p>
                             <button type="button" onclick="askNode('/action/keys_regenerate', this)">Regenerate Keys</button>
                         </section>
+
+                        <section class="action">
+                            <h3>Run two-node diagnostics</h3>
+                            <p>Test delivery, latency, protocol overhead, and CRC rejection with a direct radio peer.</p>
+                            <label for="nodeTestTarget">Peer global address</label>
+                            <input id="nodeTestTarget" type="text" inputmode="text"
+                                   maxlength="10" pattern="(?:0[xX])?[0-9a-fA-F]{1,8}"
+                                   placeholder="e.g. 01ABCDEF" required>
+                            <button id="nodeTestButton" type="button"
+                                    onclick="runNodeDiagnostics()">Run diagnostics</button>
+                            <output id="nodeTestStatus" role="status" aria-live="polite"></output>
+                        </section>
                     </div>
 
                     <div class="notice" role="note">
@@ -340,6 +373,94 @@
                 notice.textContent = "Action failed: " + error.message;
             } finally {
                 button.disabled = false;
+            }
+        }
+
+        async function fetchTextWithTimeout(url, timeoutMs) {
+            const controller = new AbortController();
+            const timeout = setTimeout(() => controller.abort(), timeoutMs);
+
+            try {
+                const response = await fetch(url, {
+                    cache: "no-store",
+                    signal: controller.signal
+                });
+                const text = await response.text();
+                return { response, text };
+            } finally {
+                clearTimeout(timeout);
+            }
+        }
+
+        async function runNodeDiagnostics() {
+            const nodeTestButton = document.getElementById("nodeTestButton");
+            const nodeTestTarget = document.getElementById("nodeTestTarget");
+            const nodeTestStatus = document.getElementById("nodeTestStatus");
+            const buttonLabel = nodeTestButton.textContent;
+            const target = nodeTestTarget.value.trim();
+
+            if (!target || !nodeTestTarget.checkValidity()) {
+                nodeTestStatus.textContent =
+                    "Enter a peer address using 1-8 hexadecimal digits.";
+                nodeTestTarget.focus();
+                return;
+            }
+
+            nodeTestButton.disabled = true;
+            nodeTestButton.textContent = "Starting diagnostics...";
+            nodeTestStatus.textContent = "Queueing diagnostics...";
+
+            try {
+                const { response: start, text: startText } =
+                    await fetchTextWithTimeout(
+                        "/action/node_test_start?target=" +
+                        encodeURIComponent(target),
+                        8000
+                    );
+                if (!start.ok) throw new Error(startText || "Could not start diagnostics.");
+
+                const deadline = Date.now() + 90000;
+                while (Date.now() < deadline) {
+                    await new Promise(resolve => setTimeout(resolve, 500));
+                    let response;
+                    let statusText;
+                    try {
+                        ({ response, text: statusText } =
+                            await fetchTextWithTimeout(
+                                "/action/node_test_status",
+                                4000
+                            ));
+                    } catch (error) {
+                        if (error.name !== "AbortError") throw error;
+                        nodeTestStatus.textContent =
+                            "Waiting for the node to finish network work...";
+                        continue;
+                    }
+                    if (!response.ok) throw new Error("Could not read diagnostic status.");
+
+                    const status = statusText.trim();
+                    if (status === "complete") {
+                        nodeTestStatus.textContent =
+                            "Diagnostics complete. Results were printed to the node log.";
+                        return;
+                    }
+                    if (status === "failed") {
+                        throw new Error("Diagnostics could not start; check the node log.");
+                    }
+                    nodeTestStatus.textContent =
+                        status === "running" ? "Running diagnostics..." : "Queued...";
+                    nodeTestButton.textContent =
+                        status === "running"
+                            ? "Diagnostics running..."
+                            : "Diagnostics queued...";
+                }
+
+                throw new Error("Timed out waiting for the diagnostic status.");
+            } catch (error) {
+                nodeTestStatus.textContent = "Diagnostics failed: " + error.message;
+            } finally {
+                nodeTestButton.disabled = false;
+                nodeTestButton.textContent = buttonLabel;
             }
         }
     </script>

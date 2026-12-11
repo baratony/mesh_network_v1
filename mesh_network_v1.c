@@ -25,6 +25,7 @@
 #include "Radio/ebyte_e32.h"
 #include "Radio/radio.h"
 #include "Radio/radio_packet_protocol.h"
+#include "Test/test.h"
 #include "Cryptographic_Functions/Cryptographic_Functions.h"
 #include "hardware/clocks.h"
 #include "hardware/vreg.h"
@@ -69,15 +70,11 @@
  * byte for byte, and a name that only exists on one side is the bug people
  * keep hitting here. */
 #define SITE_LOCAL_NEIGHBORS_FILE    "local_neighbors.txt"
-#define SITE_GLOBAL_CONNECTIONS_FILE "global_connections.bin"
+#define SITE_GLOBAL_CONNECTIONS_FILE "global_connections.txt"
 
-/* One row of the global connection graph: the node itself plus up to eight
- * neighbours, all 32-bit global addresses. */
-#define SITE_GLOBAL_CONNECTIONS_ROW_SIZE (9u * sizeof(uint32_t))
-
-/* The same cap radio.c puts on global_connections.bin, so a node can never
- * ask for a graph this core could not hold. */
-#define SITE_GLOBAL_CONNECTIONS_MAX 4096u
+/* Enough space for the maximum number of rows, each with nine eight-digit
+ * addresses, eight commas, and a newline. */
+#define SITE_GLOBAL_CONNECTIONS_MAX RADIO_GLOBAL_CONNECTIONS_TEXT_MAX_SIZE
 
 /* radio.c caps every text ledger at this many bytes, so "space left" is
  * measured against the same number the writer uses. */
@@ -98,10 +95,10 @@
 
 /* Replace these placeholders with the FTP server's connection details. */
 static ftp_client_t node_ftp = {
-    .server_ip = "192.168.12.109",
+    .server_ip = "192.168.12.103",
     .port = 21,
-    .username = "TEST",
-    .password = "TEST",
+    .username = "XXXX",
+    .password = "XXX",
     .debug = 1,
 };
 
@@ -128,6 +125,7 @@ static mpz_t shared_secret_empty;
    NOTE: the FTP calls inside radio.c must use the same lock. */
 static mutex_t network_lock;
 static volatile bool http_poll_pending;
+static absolute_time_t http_poll_busy_report_due;
 
 static void network_lock_enter(void)
 {
@@ -255,11 +253,48 @@ static bool packet_already_seen(const radio_packet_t *packet)
     if (packet->command == RADIO_CMD_PING)
         return false;
 
+    /* Test replies are matched against pending sequence numbers, so the
+     * general XOR-based cache must not silently discard a valid probe/reply. */
+    if (packet->command == RADIO_CMD_TEST_PROBE ||
+        packet->command == RADIO_CMD_TEST_REPLY)
+        return false;
+
+    /* Stop-and-wait join retries reuse their sequence. Let the handlers see
+     * those duplicates so they can repeat the ACK instead of dropping it. */
+    if (packet->command == RADIO_CMD_SEND_CONNECTIONS ||
+        packet->command == RADIO_CMD_SEND_LOCAL_ADRESS ||
+        packet->command == RADIO_CMD_RELAY_NEW_NODE)
+        return false;
+
     /* A lost RSA-fragment ACK makes the sender retransmit the same sequence.
      * The reassembler recognizes exact duplicates and must see them to ACK
      * the retry rather than letting this generic cache discard it. */
     if (packet->command == RADIO_CMD_RELAY_RSA_KEYS &&
         (packet->flags & RADIO_FLAG_FRAGMENT) != 0)
+        return false;
+
+    /* DH chunks share one sequence for signature verification; each offset is
+     * a distinct fragment, and retries must reach its reassembler to be ACKed. */
+    if ((packet->command == RADIO_CMD_SEND_ENCRYPTION_REQUEST ||
+         packet->command == RADIO_CMD_SEND_ENCRYPTION_RESPONSE ||
+         packet->command == RADIO_CMD_DH_EXCHANGE_CONFIRMED ||
+         packet->command == RADIO_CMD_DH_EXCHANGE_FAILED) &&
+        (packet->flags & RADIO_FLAG_FRAGMENT) != 0)
+        return false;
+
+    /* Acknowledged message chunks reuse one sequence number. Retries and later
+     * offsets must reach the message reassembler for offset validation/ACK. */
+    if ((packet->command == RADIO_CMD_PRIVATE_MESSAGE ||
+         packet->command == RADIO_CMD_PUBLIC_MESSAGE) &&
+        (packet->flags & RADIO_FLAG_FRAGMENT) != 0)
+        return false;
+
+    /* Routed DH fragment ACKs also share the exchange sequence. Their two-byte
+     * offset distinguishes chunks and must not be hidden by this cache. */
+    if (packet->command == RADIO_CMD_ACK &&
+        (packet->flags & RADIO_FLAG_ACK) != 0 &&
+        packet->length == 2u &&
+        packet->path_length > 1u)
         return false;
 
     uint32_t key = packet->source ^
@@ -479,6 +514,47 @@ static void dispatch_packet(const radio_packet_t *packet)
         return;
     }
 
+    if (packet->command == RADIO_CMD_TEST_PROBE)
+    {
+        /* Probe reply transmission includes a one-second delay, so only
+         * protect the FTP operations and release the W5500 before replying. */
+        if (!mesh_leg_is_ours(packet))
+        {
+            network_lock_enter();
+            bool forwarded = forward_mesh_fragment(packet);
+            network_lock_exit();
+            if (!forwarded)
+                printf("[TEST RX] Probe %u could not be forwarded\n",
+                       (unsigned)packet->sequence);
+        }
+        else if (packet->path_length < 2)
+        {
+            printf("[TEST RX] Probe %u has no return hop\n",
+                   (unsigned)packet->sequence);
+        }
+        else
+        {
+            uint32_t next_hop_global_address =
+                packet->path[packet->path_length - 2u];
+            uint16_t next_hop_local_address;
+            network_lock_enter();
+            bool hop_resolved = test_node_b_resolve_reply_hop(
+                &node_ftp,
+                next_hop_global_address,
+                &next_hop_local_address);
+            network_lock_exit();
+
+            if (!hop_resolved ||
+                !test_node_b_handle_probe(node_global_address,
+                                          next_hop_local_address,
+                                          &radio,
+                                          packet))
+                printf("[TEST RX] Probe %u was not answered\n",
+                       (unsigned)packet->sequence);
+        }
+        return;
+    }
+
     /* Packet handlers may use FTP and the W5500. Core 0 also owns W5500
      * operations while polling HTTP, so hold the shared lock for the entire
      * handler (including data transfers), not just selected FTP lookups. */
@@ -497,8 +573,25 @@ static void dispatch_packet(const radio_packet_t *packet)
             break;
 
         case RADIO_CMD_ACK:
-            handle_ack(packet);
+            if (!mesh_leg_is_ours(packet))
+                forward_mesh_fragment(packet);
+            else
+                handle_ack(packet);
             printf("[Core 1] Acknoledge Response\n");
+            break;
+
+        case RADIO_CMD_TEST_REPLY:
+            if (!mesh_leg_is_ours(packet))
+            {
+                if (!forward_mesh_fragment(packet))
+                    printf("[TEST TX] Reply %u could not be forwarded\n",
+                           (unsigned)packet->sequence);
+            }
+            else if (!test_node_a_handle_reply(packet))
+            {
+                printf("[TEST TX] Reply %u did not match a pending probe\n",
+                       (unsigned)packet->sequence);
+            }
             break;
 
         case RADIO_CMD_SET_OUTPUT:
@@ -513,20 +606,44 @@ static void dispatch_packet(const radio_packet_t *packet)
 
         /* --- mesh protocol (handlers live in radio.c) --------------- */
         case RADIO_CMD_SEND_CONNECTIONS:
-            Respond_To_Connections_Request(node_global_address,
-                                           &radio,
-                                           &node_ftp,
-                                           packet);
-            printf("[Core 1] Send Connections Response\n");
+        {
+            bool response_sent =
+                Respond_To_Connections_Request(node_global_address,
+                                               &radio,
+                                               &node_ftp,
+                                               packet);
+            if (response_sent)
+                printf("[Core 1] Connections response sent\n");
+            else
+                printf("[CORE 1] Failed to send connections response for "
+                       "packet %u\n",
+                       (unsigned)packet->sequence);
             break;
+        }
 
         case RADIO_CMD_SEND_LOCAL_ADRESS:
-            Respond_To_Local_Address(node_global_address,
-                                    &radio,
-                                    &node_ftp,
-                                    packet);
-            printf("[Core 1] Send Local Response\n");
+        {
+            bool local_address_handled =
+                Respond_To_Local_Address(node_global_address,
+                                         &radio,
+                                         &node_ftp,
+                                         packet);
+            if (local_address_handled)
+            {
+                printf("[CORE 1] Local-address packet %u from %08lX "
+                       "processed and acknowledged\n",
+                       (unsigned)packet->sequence,
+                       (unsigned long)packet->source);
+            }
+            else
+            {
+                printf("[CORE 1] Failed to process local-address packet %u "
+                       "from %08lX\n",
+                       (unsigned)packet->sequence,
+                       (unsigned long)packet->source);
+            }
             break;
+        }
 
         case RADIO_CMD_REMOVE_LOCAL_ADDRESS:
             Respond_To_Local_Address_Removal(node_global_address,
@@ -545,12 +662,21 @@ static void dispatch_packet(const radio_packet_t *packet)
             break;
 
         case RADIO_CMD_RECEIVE_GLOBAL_RSA_KEYS:
-            Respond_To_Global_RSA_Keys_Request(node_global_address,
-                                              &radio,
-                                              &node_ftp,
-                                              packet);
-            printf("[Core 1] Recieve Global RSA Keys Response\n");
+        {
+            bool keys_sent =
+                Respond_To_Global_RSA_Keys_Request(node_global_address,
+                                                   rsa_public_modulus,
+                                                   &radio,
+                                                   &node_ftp,
+                                                   packet);
+            if (keys_sent)
+                printf("[CORE 1] Global RSA key ledger sent\n");
+            else
+                printf("[CORE 1] Failed to send global RSA key ledger "
+                       "for request %u\n",
+                       (unsigned)packet->sequence);
             break;
+        }
 
         case RADIO_CMD_RELAY_NEW_NODE:
             Respond_To_New_Node(node_global_address,
@@ -619,7 +745,12 @@ static void dispatch_packet(const radio_packet_t *packet)
             {
                 shared_secret_valid = true;
                 shared_secret_peer = packet->source;
+                printf("[DH] Shared secret accepted for peer %08lX\n",
+                       (unsigned long)shared_secret_peer);
             }
+            else
+                printf("[DH] Response fragment processed; exchange not yet "
+                       "complete or confirmation failed\n");
             break;
 
         case RADIO_CMD_DH_EXCHANGE_CONFIRMED:
@@ -630,6 +761,7 @@ static void dispatch_packet(const radio_packet_t *packet)
                 break;
             }
             Respond_To_DH_Exchange_Result(node_global_address,
+                                         &radio,
                                          &node_ftp,
                                          packet);
             break;
@@ -965,8 +1097,9 @@ static bool join_mesh_as_new_node(void)
 
 #define SITE_ACTION_TEXT_MAX     1024
 #define SITE_ACTION_NAME_MAX     100
-#define SITE_ACTION_TIMEOUT_MS   15000u
+#define SITE_ACTION_TIMEOUT_MS   180000u
 #define SITE_LEDGER_TEXT_MAX     2048
+#define NODE_TEST_PROBE_COUNT    10u
 
 /* The two files the pages read. The names must match the ones radio.c
  * appends to, so they are repeated here rather than shared. */
@@ -993,6 +1126,21 @@ static volatile bool pending_private_active;
 
 static volatile bool pending_reset_active;
 static volatile bool pending_keys_active;
+static volatile bool pending_node_test_active;
+static volatile uint32_t pending_node_test_target;
+static volatile bool core1_startup_failed;
+
+enum
+{
+    NODE_TEST_STATUS_IDLE = 0,
+    NODE_TEST_STATUS_QUEUED,
+    NODE_TEST_STATUS_RUNNING,
+    NODE_TEST_STATUS_COMPLETE,
+    NODE_TEST_STATUS_FAILED
+};
+
+static volatile uint8_t node_test_status;
+static test_metrics_t node_test_metrics;
 
 /* Discussion Hall: the visitor pressed "Send". Queue a public post. */
 bool site_action_discussion_send(const char *message)
@@ -1020,10 +1168,16 @@ bool site_action_post_send(const char *recipient, const char *message)
 {
     if (recipient == NULL || message == NULL ||
         recipient[0] == '\0' || message[0] == '\0')
+    {
+        printf("[SITE] Private letter rejected: recipient or message is empty\n");
         return false;
+    }
 
     if (pending_private_active)
+    {
+        printf("[SITE] Private letter rejected: another letter is still pending\n");
         return false;
+    }
 
     size_t length = strlen(message);
     if (length >= sizeof(pending_private_text))
@@ -1039,6 +1193,9 @@ bool site_action_post_send(const char *recipient, const char *message)
     memcpy(pending_private_recipient, recipient, length);
     pending_private_recipient[length] = '\0';
     pending_private_active = true;
+    printf("[SITE] Private letter queued for %s (%u characters)\n",
+           pending_private_recipient,
+           (unsigned)strlen(pending_private_text));
     return true;
 }
 
@@ -1129,6 +1286,45 @@ static bool parse_global_address(const char *text, uint32_t *address)
     return true;
 }
 
+bool site_action_node_test(const char *target_text)
+{
+    uint32_t target;
+    if (core1_startup_failed ||
+        !parse_global_address(target_text, &target) ||
+        pending_node_test_active ||
+        node_test_status == NODE_TEST_STATUS_QUEUED ||
+        node_test_status == NODE_TEST_STATUS_RUNNING)
+    {
+        printf("[SITE] Diagnostics request rejected (invalid target, busy, "
+               "or Core 1 startup failed)\n");
+        return false;
+    }
+
+    pending_node_test_target = target;
+    node_test_status = NODE_TEST_STATUS_QUEUED;
+    pending_node_test_active = true;
+    printf("[SITE] Diagnostics request queued for %08lX\n",
+           (unsigned long)target);
+    return true;
+}
+
+const char *site_action_node_test_status(void)
+{
+    switch (node_test_status)
+    {
+        case NODE_TEST_STATUS_QUEUED:
+            return "queued";
+        case NODE_TEST_STATUS_RUNNING:
+            return "running";
+        case NODE_TEST_STATUS_COMPLETE:
+            return "complete";
+        case NODE_TEST_STATUS_FAILED:
+            return "failed";
+        default:
+            return "idle";
+    }
+}
+
 /* "Refresh" and the folder switches re-read the node's own copy of a text
  * file and show what is in it, so the page and the node are known to be
  * looking at the same list. */
@@ -1164,9 +1360,7 @@ static bool node_read_ledger_file(const char *file_name)
 }
 
 /* --- the numbers the home page asks for ---------------------------------
- * How many nodes the global connection graph knows about. Its rows are
- * fixed-size and every node owns exactly one row, so the row count is the
- * size of the mesh as this node can see it. */
+ * Count non-empty CSV rows in the readable global graph ledger. */
 static uint8_t graph_file[SITE_GLOBAL_CONNECTIONS_MAX];
 static size_t graph_file_length;
 static bool graph_file_overflow;
@@ -1195,14 +1389,18 @@ static uint16_t site_count_graph_nodes(void)
         return 0u;
 
     uint16_t rows = 0u;
-
-    for (size_t offset = 0; offset + 3u < graph_file_length;
-         offset += SITE_GLOBAL_CONNECTIONS_ROW_SIZE)
+    size_t line_start = 0u;
+    while (line_start < graph_file_length)
     {
-        /* A row of four zero words is padding, not a node. */
-        if (graph_file[offset] != 0u || graph_file[offset + 1u] != 0u ||
-            graph_file[offset + 2u] != 0u || graph_file[offset + 3u] != 0u)
+        size_t line_end = line_start;
+        while (line_end < graph_file_length && graph_file[line_end] != '\n')
+            ++line_end;
+
+        if (line_end > line_start &&
+            !(line_end == line_start + 1u && graph_file[line_start] == '\r'))
             ++rows;
+
+        line_start = line_end + 1u;
     }
 
     return rows;
@@ -1309,16 +1507,30 @@ static bool start_dh_exchange_with(uint32_t peer)
 
         if (!radio_find_neighbor_local_address(&node_ftp, route[1], &first_hop))
             printf("[SITE] The first hop of the route is not a neighbour we can dial\n");
-        else if (!Create_DH_Exchange_Packet(peer,
+        else
+        {
+            printf("[SITE] Sending DH request to %08lX via %08lX "
+                   "(radio address %u)\n",
+                   (unsigned long)peer,
+                   (unsigned long)route[1],
+                   (unsigned int)first_hop);
+            if (!Create_DH_Exchange_Packet(peer,
                                            node_global_address,
                                            route,
                                            &route_length,
                                            first_hop,
                                            rsa_private_exponent,
                                            rsa_public_modulus))
-            printf("[SITE] Could not start the exchange, one may be in flight\n");
-        else
-            started = true;
+            {
+                printf("[SITE] Could not start the exchange, one may be in flight\n");
+            }
+            else
+            {
+                printf("[SITE] DH request transmission completed for %08lX\n",
+                       (unsigned long)peer);
+                started = true;
+            }
+        }
     }
 
     network_lock_exit();
@@ -1335,6 +1547,10 @@ static bool start_dh_exchange_with(uint32_t peer)
 static bool await_shared_secret_with(uint32_t peer)
 {
     absolute_time_t timeout = make_timeout_time_ms(SITE_ACTION_TIMEOUT_MS);
+    absolute_time_t progress_due = make_timeout_time_ms(2000u);
+    printf("[SITE] Waiting up to %u ms for DH response from %08lX\n",
+           (unsigned int)SITE_ACTION_TIMEOUT_MS,
+           (unsigned long)peer);
 
     while (!time_reached(timeout))
     {
@@ -1343,12 +1559,36 @@ static bool await_shared_secret_with(uint32_t peer)
         if (radio_receive_packet(&radio, &packet) &&
             packet_is_for_us(&packet) &&
             !packet_already_seen(&packet))
+        {
+            printf("[SITE] Dispatching command %04X sequence %u from %08lX "
+                   "while waiting for DH\n",
+                   (unsigned int)packet.command,
+                   (unsigned int)packet.sequence,
+                   (unsigned long)packet.source);
             dispatch_packet(&packet);
+            printf("[SITE] Finished dispatching command %04X sequence %u\n",
+                   (unsigned int)packet.command,
+                   (unsigned int)packet.sequence);
+        }
 
         if (shared_secret_valid &&
             shared_secret_peer == peer &&
             mpz_sgn(shared_secret) > 0)
+        {
+            printf("[SITE] Usable shared secret is ready for %08lX\n",
+                   (unsigned long)peer);
             return true;
+        }
+
+        if (time_reached(progress_due))
+        {
+            printf("[SITE] Still waiting for DH response from %08lX "
+                   "(secret_valid=%u peer=%08lX)\n",
+                   (unsigned long)peer,
+                   shared_secret_valid ? 1u : 0u,
+                   (unsigned long)shared_secret_peer);
+            progress_due = make_timeout_time_ms(2000u);
+        }
 
         sleep_ms(1);
     }
@@ -1384,17 +1624,33 @@ static void run_private_letter(void)
     shared_secret_peer = 0;
     mpz_set_ui(shared_secret, 0);
 
+    printf("[SITE] Starting DH exchange with %08lX for private letter\n",
+           (unsigned long)target);
     if (!start_dh_exchange_with(target))
+    {
+        printf("[SITE] Could not start DH exchange with %08lX\n",
+               (unsigned long)target);
         return;
+    }
 
     if (!await_shared_secret_with(target))
+    {
+        printf("[SITE] DH exchange with %08lX did not produce a usable secret; "
+               "private letter not sent\n",
+               (unsigned long)target);
         return;
+    }
 
     printf("[SITE] Shared secret with %08lX confirmed\n", (unsigned long)target);
+    printf("[SITE] Starting encrypted private-message transmission to %08lX\n",
+           (unsigned long)target);
 
     bool acknowledged;
 
+    printf("[SITE] Acquiring network lock for private-message transmission\n");
     network_lock_enter();
+    printf("[SITE] Calling Send_Private_Message for %08lX\n",
+           (unsigned long)target);
     acknowledged = Send_Private_Message(node_global_address,
                                        target,
                                        pending_private_text,
@@ -1428,6 +1684,64 @@ static void run_public_message(void)
         printf("[SITE] The post did not reach every neighbour\n");
     else
         printf("[SITE] Post published to the discussion hall\n");
+}
+
+/* Start the two-node diagnostics on Core 1. Node B replies in dispatch_packet;
+ * this function returns immediately so the receive loop remains available. */
+static void run_node_tests(uint32_t target)
+{
+    if (target == node_global_address)
+    {
+        printf("[TEST] Target must be a different node\n");
+        node_test_status = NODE_TEST_STATUS_FAILED;
+        return;
+    }
+
+    network_lock_enter();
+    test_metrics_init(&node_test_metrics);
+    bool started = test_node_a_start(&node_test_metrics,
+                                     node_global_address,
+                                     target,
+                                     &radio,
+                                     &node_ftp,
+                                     NODE_TEST_PROBE_COUNT);
+    network_lock_exit();
+
+    if (!started)
+    {
+        printf("[TEST] Could not start tests against %08lX\n",
+               (unsigned long)target);
+        test_metrics_print(&node_test_metrics);
+        node_test_status = NODE_TEST_STATUS_FAILED;
+        return;
+    }
+
+    node_test_status = NODE_TEST_STATUS_RUNNING;
+    printf("[TEST] Running two-node tests against %08lX: %u probes\n",
+           (unsigned long)target,
+           (unsigned)NODE_TEST_PROBE_COUNT);
+}
+
+static void service_node_test_completion(void)
+{
+    if (node_test_status != NODE_TEST_STATUS_RUNNING)
+        return;
+
+    if (test_node_a_service())
+        return;
+
+    test_metrics_print(&node_test_metrics);
+    node_test_status = NODE_TEST_STATUS_COMPLETE;
+}
+
+static void service_pending_node_test(void)
+{
+    if (!pending_node_test_active)
+        return;
+
+    uint32_t target = pending_node_test_target;
+    pending_node_test_active = false;
+    run_node_tests(target);
 }
 
 /* The folder switches: "inbox" is the private letters, "all" adds the public
@@ -1654,6 +1968,8 @@ static void service_pending_site_actions(void)
         run_node_reset();
         pending_reset_active = false;
     }
+
+    service_pending_node_test();
 
     if (pending_snapshot_refresh)
     {
@@ -1908,10 +2224,12 @@ void second_core_code(void)
 
     site_snapshot_stage = SITE_SNAPSHOT_STAGE_NEIGHBORS;
     site_snapshot_refresh_pending = true;
-    printf("[CORE 1] Dispaching packets.\n");
-    /* Receive, sort and dispatch. */
+    printf("[CORE 1] Radio receive and dispatch loop active.\n");
+    /* Receive, sort and dispatch packets continuously. */
     while (true)
     {
+        radio_service_pending_pongs(&radio);
+        test_node_b_service();
         radio_packet_t packet;
         bool packet_received = radio_receive_packet(&radio, &packet);
 
@@ -1924,11 +2242,15 @@ void second_core_code(void)
         {
             if (!packet_already_seen(&packet))
                 dispatch_packet(&packet);
+            service_node_test_completion();
+            service_pending_node_test();
+            service_pending_site_actions();
             continue;
         }
 
         if (!packet_received)
         {
+            service_node_test_completion();
             /* Run queued site work only when the radio has no packet ready.
              * This keeps any received packet from waiting behind an FTP or
              * application operation. */
@@ -1948,14 +2270,25 @@ void second_core_code(void)
         }
 
         if (!packet_is_for_us(&packet))
+        {
+            service_node_test_completion();
+            service_pending_node_test();
             continue;
+        }
 
         printf("[CORE 1] Packet Received.\n");        
 
         if (packet_already_seen(&packet))
+        {
+            service_node_test_completion();
+            service_pending_node_test();
             continue;
+        }
 
         dispatch_packet(&packet);
+        service_node_test_completion();
+        service_pending_node_test();
+        service_pending_site_actions();
     }
 }
 
@@ -2100,18 +2433,27 @@ int main(void)
         {
             uint32_t ftp_startup_status = multicore_fifo_pop_blocking();
             if (ftp_startup_status == FTP_STARTUP_FAILED)
+            {
+                core1_startup_failed = true;
                 printf("[CORE 0] FTP startup failed; HTTP service remains active.\n");
+            }
             ftp_startup_status_reported = true;
         }
 
         if (ethernet_ready)
         {
-            http_poll_pending = true;
             if (network_lock_try_enter())
             {
+                http_poll_pending = true;
                 http_server_poll();
-                network_lock_exit();
                 http_poll_pending = false;
+                network_lock_exit();
+                http_poll_busy_report_due = make_timeout_time_ms(1000);
+            }
+            else if (time_reached(http_poll_busy_report_due))
+            {
+          //      printf("[HTTP] Poll deferred: W5500 is busy on Core 1\n");
+                http_poll_busy_report_due = make_timeout_time_ms(1000);
             }
         }
         sleep_ms(10);

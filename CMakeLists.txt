@@ -60,6 +60,7 @@ target_link_libraries(ethernet_setup
 
 add_executable(mesh_network_v1
     mesh_network_v1.c
+    Test/test.c
     Website/site_server.c
     Website/site_assets.c
     Website/site_stats.c

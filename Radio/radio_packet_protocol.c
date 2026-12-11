@@ -22,6 +22,7 @@
 #endif
 
 #define RADIO_RX_INTERBYTE_TIMEOUT_US 100000
+#define RADIO_RX_DIAGNOSTIC_INTERVAL_MS 5000u
 
 /* One reassembly buffer per E32 device. The program only ever has one radio
  * (`e32_t radio`), but keeping a table means the same code would work if a
@@ -37,9 +38,13 @@ typedef struct
     uint16_t expected_length;              /* where the current packet must end; 0 = unknown yet */
     bool active;                           /* we are inside a packet (past the START byte) */
     absolute_time_t last_byte_at;          /* last byte time, for partial-frame recovery */
+    absolute_time_t diagnostic_due;
+    uint32_t diagnostic_uart_bytes;
+    uint32_t diagnostic_noise_bytes;
 } radio_rx_state_t;
 
 static radio_rx_state_t rx_states[RADIO_RX_STATE_SLOTS];
+static uint32_t test_probe_crc_rejections;
 
 #if RADIO_DEBUG_RX_BYTES
 static void radio_debug_print_bytes(const char *label,
@@ -258,6 +263,8 @@ static radio_rx_state_t *get_rx_state(e32_t *dev)
     {
         memset(free_state, 0, sizeof(*free_state));
         free_state->dev = dev;
+        free_state->diagnostic_due =
+            make_timeout_time_ms(RADIO_RX_DIAGNOSTIC_INTERVAL_MS);
         return free_state;
     }
 
@@ -571,6 +578,16 @@ bool radio_packet_decode(const uint8_t *buffer,
     return true;
 }
 
+void radio_test_probe_crc_rejections_reset(void)
+{
+    test_probe_crc_rejections = 0;
+}
+
+uint32_t radio_test_probe_crc_rejections(void)
+{
+    return test_probe_crc_rejections;
+}
+
 /* -------------------------------------------------------------------------
  * BROADCAST HELPER
  * Used by radio_send_packet() to decide whether a packet may be handed to
@@ -680,6 +697,7 @@ bool radio_receive_packet(e32_t *dev,
     while (uart_is_readable(dev->uart))
     {
         uint8_t byte = uart_getc(dev->uart);
+        ++state->diagnostic_uart_bytes;
 
         absolute_time_t now = get_absolute_time();
         if (state->active &&
@@ -700,7 +718,10 @@ bool radio_receive_packet(e32_t *dev,
         if (!state->active)
         {
             if (byte != RADIO_PACKET_START)
+            {
+                ++state->diagnostic_noise_bytes;
                 continue;
+            }
 
             state->active = true;
             state->position = 0;
@@ -836,6 +857,16 @@ bool radio_receive_packet(e32_t *dev,
                     state->buffer,
                     state->expected_length - RADIO_PACKET_CRC_SIZE);
 
+                if (received_crc != calculated_crc &&
+                    read_u16_be(&state->buffer[header_size - 7u]) ==
+                        RADIO_CMD_TEST_PROBE)
+                {
+                    ++test_probe_crc_rejections;
+                    printf("[RADIO RX] Rejected CRC-invalid TEST_PROBE "
+                           "(count=%lu)\n",
+                           (unsigned long)test_probe_crc_rejections);
+                }
+
                 printf("[RADIO RX] Rejected frame: %u bytes, declared payload "
                        "%u, CRC received=%04X calculated=%04X.\n",
                        (unsigned)state->expected_length,
@@ -861,6 +892,22 @@ bool radio_receive_packet(e32_t *dev,
                 return true;
             }
         }
+    }
+
+    if (time_reached(state->diagnostic_due))
+    {
+        printf("[RADIO RX] UART diagnostics: %lu bytes read, %lu bytes "
+               "discarded before frame start, partial frame %u/%u "
+               "(active=%u)\n",
+               (unsigned long)state->diagnostic_uart_bytes,
+               (unsigned long)state->diagnostic_noise_bytes,
+               (unsigned)state->position,
+               (unsigned)state->expected_length,
+               state->active ? 1u : 0u);
+        state->diagnostic_uart_bytes = 0;
+        state->diagnostic_noise_bytes = 0;
+        state->diagnostic_due =
+            make_timeout_time_ms(RADIO_RX_DIAGNOSTIC_INTERVAL_MS);
     }
 
     return false;

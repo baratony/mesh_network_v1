@@ -63,16 +63,19 @@
             flex-wrap: wrap;
         }
 
-        nav a {
+        nav a,
+        nav button {
             padding: 10px 16px;
             color: var(--gold-light);
             background: transparent;
             border: 1px solid var(--border);
             font: inherit;
             text-decoration: none;
+            cursor: pointer;
         }
 
-        nav a:hover {
+        nav a:hover,
+        nav button:hover {
             background: var(--brown);
             border-color: var(--gold);
         }
@@ -264,7 +267,8 @@
                 padding-right: 18px;
             }
 
-            nav a {
+            nav a,
+            nav button {
                 padding: 8px;
                 font-size: 12px;
             }
@@ -282,6 +286,8 @@
         <nav aria-label="Main navigation">
             <a href="/index.html">Home</a>
             <a href="/Post_Office/Post_Office.html">Post Office</a>
+            <button id="snapshotRefreshButton" type="button">Refresh Site Data</button>
+            <span id="snapshotRefreshStatus" role="status" aria-live="polite"></span>
         </nav>
     </header>
 
@@ -325,8 +331,15 @@
     </section>
 
     <script>
-        fetch("/Discussion_Hall/current_discussion.txt", { cache: "no-store" })
-            .then(response => {
+        async function loadDiscussionMessages() {
+            const messages = document.getElementById("messages");
+            messages.textContent = "Loading messages...";
+
+            try {
+                const response = await fetch(
+                    "/Discussion_Hall/current_discussion.txt",
+                    { cache: "no-store" }
+                );
                 if (!response.ok) {
                     throw new Error(
                         "Could not load the discussion (HTTP " +
@@ -334,15 +347,56 @@
                     );
                 }
 
-                return response.text();
-            })
-            .then(text => {
-                document.getElementById("messages").textContent = text;
-            })
-            .catch(error => {
-                document.getElementById("messages").textContent =
-                    "Error loading messages: " + error.message;
-            });
+                messages.textContent = await response.text();
+            } catch (error) {
+                messages.textContent = "Error loading messages: " + error.message;
+            }
+        }
+
+        async function refreshSiteData() {
+            const button = document.getElementById("snapshotRefreshButton");
+            const status = document.getElementById("snapshotRefreshStatus");
+            button.disabled = true;
+            status.textContent = "Refreshing site data...";
+
+            try {
+                const request = await fetch("/action/site_snapshot_refresh", {
+                    cache: "no-store"
+                });
+                if (!request.ok) {
+                    throw new Error(
+                        "Refresh request failed (HTTP " + request.status + ")."
+                    );
+                }
+
+                for (let attempt = 0; attempt < 60; ++attempt) {
+                    await new Promise(resolve => setTimeout(resolve, 1000));
+                    const response = await fetch("/action/site_snapshot_status", {
+                        cache: "no-store"
+                    });
+                    if (!response.ok) {
+                        throw new Error("Could not check refresh status.");
+                    }
+
+                    const refreshState = (await response.text()).trim();
+                    if (refreshState === "complete") {
+                        await loadDiscussionMessages();
+                        status.textContent = "Site data refreshed.";
+                        return;
+                    }
+                }
+
+                throw new Error("Site data refresh timed out.");
+            } catch (error) {
+                status.textContent = error.message;
+            } finally {
+                button.disabled = false;
+            }
+        }
+
+        document.getElementById("snapshotRefreshButton")
+            .addEventListener("click", refreshSiteData);
+        loadDiscussionMessages();
 
         async function sendMessage(event) {
             event.preventDefault();

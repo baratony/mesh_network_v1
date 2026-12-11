@@ -51,6 +51,11 @@ bool site_action_node_reset(void);
 /* "Regenerate Keys": build a fresh RSA key pair for this node. */
 bool site_action_keys_regenerate(void);
 
+/* Run delivery, latency, protocol-overhead, and CRC-tamper tests against a
+ * peer identified by its global address. */
+bool site_action_node_test(const char *target);
+const char *site_action_node_test_status(void);
+
 #ifdef __cplusplus
 }
 #endif

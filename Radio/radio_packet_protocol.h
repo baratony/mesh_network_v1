@@ -51,7 +51,7 @@
 /* The epoch is hard-coded and NEVER changes: it is baked into every global
  * address that has ever been handed out, so changing it would invalidate all
  * existing nodes. Keep it fixed forever. */
-#define RADIO_EPOCH_YEAR  2020
+#define RADIO_EPOCH_YEAR  2021
 #define RADIO_EPOCH_MONTH 1
 #define RADIO_EPOCH_DAY   1
 
@@ -139,6 +139,8 @@ typedef enum
      * receives them, which is what lets the sender detect a lost fragment. */
     RADIO_CMD_PRIVATE_MESSAGE = 0xB1,
     RADIO_CMD_PUBLIC_MESSAGE  = 0xB2,
+    RADIO_CMD_TEST_PROBE      = 0xB3,
+    RADIO_CMD_TEST_REPLY      = 0xB4,
 
     /* (the duplicated tail of the original enum has been folded into the
      * groups above - the numeric values are unchanged) */
@@ -155,6 +157,7 @@ typedef enum
 #define RADIO_FLAG_FRAGMENT    (1u << 3)  /* part of a larger reassembled payload */
 #define RADIO_FLAG_ENCRYPTED   (1u << 4)  /* payload is nonce||ciphertext||tag */
 #define RADIO_FLAG_ROUTED      (1u << 5)  /* follow path[] instead of broadcasting */
+#define RADIO_FLAG_RSA_KEYS_SELF_ONLY (1u << 6) /* bootstrap request for provider's own key only */
 
 /* The in-memory form of one message. This is what every handler in radio.c
  * and mesh_network_v1.c actually manipulates; radio_packet_encode()/decode()
@@ -286,6 +289,10 @@ bool radio_packet_decode(
     uint16_t buffer_length,
     radio_packet_t *packet
 );
+
+/* Test-only count of CRC-invalid frames whose wire command is TEST_PROBE. */
+void radio_test_probe_crc_rejections_reset(void);
+uint32_t radio_test_probe_crc_rejections(void);
 
 /* The single send primitive used by every handler in radio.c.
  *

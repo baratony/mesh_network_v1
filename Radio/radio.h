@@ -12,7 +12,7 @@
  * anything:
  *   - the E32 radio      (send/receive packets to physical neighbours)
  *   - an FTP server      (the persistent per-node ledger: local_neighbors.txt,
- *                         global_connections.bin, global_rsa_key_list)
+ *                         global_connections.txt, global_rsa_key_list)
  *   - the node's RSA key (to sign/verify what it sends and receives)
  *
  * Naming convention used throughout: functions starting with Request_/Relay_
@@ -44,6 +44,11 @@ typedef struct
     uint32_t global_address;
     uint16_t local_address;
 } radio_neighbor_t;
+
+typedef void (*radio_wait_packet_handler_t)(const radio_packet_t *packet,
+                                            bool file_transfer_active);
+
+void radio_set_wait_packet_handler(radio_wait_packet_handler_t handler);
 
 /* Hard cap on how many physical neighbours a node tracks. It bounds every
  * stack array in radio.c, so raising it also raises stack usage. */
@@ -121,13 +126,26 @@ bool Respond_To_Connections_Request(uint32_t global_address,
                                     const radio_packet_t *request);
 
 /* -------------------------------------------------------------------------
- * THE GLOBAL CONNECTION GRAPH (global_connections.bin)
+ * THE GLOBAL CONNECTION GRAPH (global_connections.txt)
  *
- * An adjacency list of the whole mesh, replicated on every node's FTP server
- * as rows of 9 uint32: [self, neighbour, neighbour, ..., 0-padded]. No node
- * knows the whole mesh; each one merges what it hears from its neighbours and
- * republishes. These two functions move that file across a hop.
+ * The FTP ledger is one CSV row per node: an eight-digit hexadecimal global
+ * address followed by up to eight comma-separated neighbour addresses.
+ * Internally and over the radio, each row remains 9 uint32 values, zero-padded.
+ * These limits are shared with the website's network snapshot reader.
  * ------------------------------------------------------------------------- */
+#define RADIO_GLOBAL_CONNECTIONS_FILE_MAX_SIZE 4096u
+#define RADIO_GLOBAL_CONNECTIONS_ROW_SIZE (9u * sizeof(uint32_t))
+#define RADIO_GLOBAL_CONNECTIONS_MAX_ROWS \
+    (RADIO_GLOBAL_CONNECTIONS_FILE_MAX_SIZE / \
+     RADIO_GLOBAL_CONNECTIONS_ROW_SIZE)
+#define RADIO_GLOBAL_CONNECTIONS_TEXT_ROW_MAX_SIZE (9u * 8u + 8u + 1u)
+#define RADIO_GLOBAL_CONNECTIONS_TEXT_MAX_SIZE \
+    (RADIO_GLOBAL_CONNECTIONS_MAX_ROWS * \
+         RADIO_GLOBAL_CONNECTIONS_TEXT_ROW_MAX_SIZE + \
+     1u)
+
+/* These functions still move the bounded binary row representation across a
+ * radio hop; only the persistent FTP filename and format are CSV text. */
 
 /* Join-sequence step: ask the OLDEST neighbour (the one that joined first,
  * so it has the most complete view) for the whole graph and upload it. */
@@ -155,8 +173,11 @@ bool Request_Global_RSA_Keys(uint32_t global_address,
                              e32_t *radio,
                              ftp_client_t *ftp);
 
-/* Serving side of the ledger transfer. */
+/* Serving side of the ledger transfer. If the local ledger is empty, the
+ * responder seeds it with its own address/key and keys fetched from its
+ * directly known neighbours before transferring it. */
 bool Respond_To_Global_RSA_Keys_Request(uint32_t global_address,
+                                       mpz_t public_modulus,
                                        e32_t *radio,
                                        ftp_client_t *ftp,
                                        const radio_packet_t *request);
@@ -169,6 +190,12 @@ bool Find_Shortest_Global_Route(uint32_t source,
                                 ftp_client_t *ftp,
                                 uint32_t *path,
                                 uint8_t *path_length);
+bool Find_Shortest_Global_Route_Avoiding(uint32_t source,
+                                         uint32_t destination,
+                                         uint32_t excluded_node,
+                                         ftp_client_t *ftp,
+                                         uint32_t *path,
+                                         uint8_t *path_length);
 
 /* -------------------------------------------------------------------------
  * GRAPH PROPAGATION (how the mesh learns about changes)
@@ -249,6 +276,7 @@ bool Respond_To_DH_Exchange_Response(uint32_t global_address,
 /* Final step on the origin's side: verify and report the outcome, and clear
  * the pending-exchange state so a new one may start. */
 bool Respond_To_DH_Exchange_Result(uint32_t global_address,
+                                   e32_t *radio,
                                    ftp_client_t *ftp,
                                    const radio_packet_t *result);
 
@@ -301,6 +329,10 @@ void Ping_Response(uint32_t Global_Adress,
                    uint16_t Local_Adress,
                    e32_t *radio,
                    radio_packet_t sender_packet);
+
+/* Send queued discovery PONGs whose randomized backoff has elapsed. Call
+ * regularly from the radio receive loop. */
+void radio_service_pending_pongs(e32_t *radio);
 
 /* Step 3 of the join sequence: publish the local address we just chose to
  * every neighbour, so they can address us with the E32. */

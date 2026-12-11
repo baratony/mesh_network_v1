@@ -23,6 +23,7 @@
 #define HTTP_SOCKET       2
 #define HTTP_PORT         80
 #define HTTP_SEND_TIMEOUT_MS 5000
+#define HTTP_KEEP_ALIVE_TIMEOUT_MS 30000
 
 /* A request is assembled across several recv() calls: the W5500 hands back
  * whatever arrived since the last call, not whole requests. */
@@ -46,7 +47,9 @@
 static char request_buffer[SITE_REQUEST_MAX];
 static size_t request_length;
 static bool http_client_connected;
+static bool http_disconnect_started;
 static absolute_time_t http_rx_diagnostic_due;
+static absolute_time_t http_idle_deadline;
 
 /* Decoded copies of the query arguments, so the handlers always receive a
  * plain, NUL-terminated C string of bounded length. */
@@ -55,6 +58,52 @@ static char arg_first[SITE_QUERY_ARG_MAX];
 /* A POST body is not a query argument: a letter may be much longer than one,
  * so it gets its own buffer, sized like the request itself. */
 static char arg_body[SITE_REQUEST_MAX];
+
+static const char *site_find_content_length(const char *separator)
+{
+    const char *line = strstr(request_buffer, "\r\n");
+    if (line == NULL || line >= separator)
+        return NULL;
+    line += 2;
+
+    while (line < separator)
+    {
+        const char *line_end = strstr(line, "\r\n");
+        if (line_end == NULL || line_end > separator)
+            line_end = separator;
+
+        const char *colon = memchr(line, ':', (size_t)(line_end - line));
+        if (colon != NULL &&
+            (size_t)(colon - line) == sizeof("Content-Length") - 1u)
+        {
+            static const char header_name[] = "Content-Length";
+            bool matches = true;
+            for (size_t i = 0; i < sizeof(header_name) - 1u; ++i)
+            {
+                char character = line[i];
+                char expected = header_name[i];
+                if (character >= 'A' && character <= 'Z')
+                    character = (char)(character + ('a' - 'A'));
+                if (expected >= 'A' && expected <= 'Z')
+                    expected = (char)(expected + ('a' - 'A'));
+                if (character != expected)
+                {
+                    matches = false;
+                    break;
+                }
+            }
+
+            if (matches)
+                return colon + 1;
+        }
+
+        if (line_end == separator)
+            break;
+        line = line_end + 2;
+    }
+
+    return NULL;
+}
 
 /* --------------------------------------------------------------------------
  * Writing the response
@@ -116,6 +165,8 @@ static void site_send_status(int code, const char *body)
         reason = "OK";
     else if (code == 202)
         reason = "Accepted";
+    else if (code == 400)
+        reason = "Bad Request";
     else if (code == 409)
         reason = "Conflict";
     else if (code == 404)
@@ -129,7 +180,7 @@ static void site_send_status(int code, const char *body)
                           "HTTP/1.1 %d %s\r\n"
                           "Content-Type: text/plain; charset=utf-8\r\n"
                           "Content-Length: %u\r\n"
-                          "Connection: close\r\n"
+                          "Connection: keep-alive\r\n"
                           "\r\n"
                           "%s",
                           code,
@@ -156,7 +207,8 @@ static void site_send_asset(const site_asset_t *asset)
                           "HTTP/1.1 200 OK\r\n"
                           "Content-Type: %s\r\n"
                           "Content-Length: %u\r\n"
-                          "Connection: close\r\n"
+                          "Cache-Control: no-store\r\n"
+                          "Connection: keep-alive\r\n"
                           "\r\n",
                           asset->content_type,
                           (unsigned)asset->length);
@@ -236,7 +288,7 @@ static void site_send_plain(const char *body, size_t length)
                                   "Content-Type: text/plain; charset=utf-8\r\n"
                                   "Content-Length: %u\r\n"
                                   "Cache-Control: no-store\r\n"
-                                  "Connection: close\r\n"
+                                  "Connection: keep-alive\r\n"
                                   "\r\n",
                                   (unsigned)length);
 
@@ -273,16 +325,12 @@ static int site_request_complete(void)
     if (separator == NULL)
         return request_length >= sizeof(request_buffer) - 1u ? 1 : 0;
 
-    /* No body was promised. */
-    if (separator[4] == '\0')
-        return 1;
-
-    const char *content_length = strstr(request_buffer, "Content-Length:");
-    if (content_length == NULL || content_length > separator)
+    const char *content_length = site_find_content_length(separator);
+    if (content_length == NULL)
         return 1; /* a browser that sent no Content-Length sends no body */
 
     unsigned int declared = 0;
-    if (sscanf(content_length + 15, "%u", &declared) != 1)
+    if (sscanf(content_length, "%u", &declared) != 1)
         return 1;
 
     size_t body_present = request_length - (size_t)(separator - request_buffer) - 4u;
@@ -463,7 +511,8 @@ static void site_send_rendered(const site_asset_t *asset)
                                   "HTTP/1.1 200 OK\r\n"
                                   "Content-Type: %s\r\n"
                                   "Transfer-Encoding: chunked\r\n"
-                                  "Connection: close\r\n"
+                                  "Cache-Control: no-store\r\n"
+                                  "Connection: keep-alive\r\n"
                                   "\r\n",
                                   asset->content_type);
 
@@ -497,25 +546,26 @@ static void site_dispatch(void)
 {
     char path[256];
     size_t copied = 0;
+    const char *line_end = strstr(request_buffer, "\r\n");
+    if (line_end == NULL)
+        line_end = request_buffer + strlen(request_buffer);
 
     const char *cursor = request_buffer;
-
-    /* Skip an optional method, i.e. anything before the first '/'. */
-    const char *slash = strchr(request_buffer, '/');
-    if (slash != NULL)
-        cursor = slash;
-    else
+    const char *first_space = memchr(cursor, ' ',
+                                     (size_t)(line_end - cursor));
+    if (cursor[0] != '/' && first_space != NULL)
     {
-        const char *space = strchr(request_buffer, ' ');
-        if (space != NULL)
-            cursor = space + 1;
+        cursor = first_space + 1;
+        while (cursor < line_end && *cursor == ' ')
+            ++cursor;
     }
 
-    /* Copy up to the first space or '?', which is the path proper. */
-    while (*cursor != '\0' && *cursor != ' ' && copied + 1u < sizeof(path))
+    while (cursor < line_end && *cursor != ' ' && *cursor != '\t' &&
+           copied + 1u < sizeof(path))
         path[copied++] = *cursor++;
 
     path[copied] = '\0';
+    printf("[HTTP] request target: %s\n", path);
 
     /* A bare "/" or an empty path is the home page. */
     if (path[0] == '\0' || strcmp(path, "/") == 0)
@@ -631,17 +681,41 @@ static void site_dispatch(void)
     }
     else if (strcmp(action, "post_send") == 0)
     {
-        site_decode_arg(query, "recipient", arg_first, sizeof(arg_first));
+        bool recipient_found =
+            site_decode_arg(query, "recipient", arg_first, sizeof(arg_first));
 
-        size_t body_length = strlen(body);
+        size_t body_length = (separator != NULL)
+                                 ? request_length -
+                                       (size_t)(body - request_buffer)
+                                 : 0u;
         if (body_length >= sizeof(arg_body))
             body_length = sizeof(arg_body) - 1u;
         memcpy(arg_body, body, body_length);
         arg_body[body_length] = '\0';
 
+        printf("[HTTP] Post Office handler: recipient=%s (%u chars), "
+               "body=%u bytes\n",
+               recipient_found ? "present" : "missing",
+               (unsigned)strlen(arg_first),
+               (unsigned)body_length);
+
+        if (!recipient_found || arg_first[0] == '\0')
+        {
+            printf("[HTTP] Post Office request rejected: recipient is missing\n");
+            site_send_status(400, "A recipient address is required.");
+            return;
+        }
+
+        if (body_length == 0u || arg_body[0] == '\0')
+        {
+            printf("[HTTP] Post Office request rejected: message body is empty\n");
+            site_send_status(400, "The message body is empty.");
+            return;
+        }
+
         if (!site_action_post_send(arg_first, arg_body))
         {
-            site_send_status(409, "Node is busy or the recipient/message is empty.");
+            site_send_status(409, "A private letter is already pending.");
             return;
         }
         site_send_status(202, "queued");
@@ -665,6 +739,23 @@ static void site_dispatch(void)
             return;
         }
         site_send_status(202, "queued");
+        return;
+    }
+    else if (strcmp(action, "node_test_start") == 0)
+    {
+        printf("[HTTP] Node diagnostics start requested\n");
+        site_decode_arg(query, "target", arg_first, sizeof(arg_first));
+        if (!site_action_node_test(arg_first))
+        {
+            site_send_status(409, "Node is busy or the target address is invalid.");
+            return;
+        }
+        site_send_status(202, "queued");
+        return;
+    }
+    else if (strcmp(action, "node_test_status") == 0)
+    {
+        site_send_status(200, site_action_node_test_status());
         return;
     }
     else
@@ -703,6 +794,7 @@ void http_server_init(void)
 
     request_length = 0;
     http_client_connected = false;
+    http_disconnect_started = false;
 
     printf("[HTTP] site server listening on port %u\n", HTTP_PORT);
 }
@@ -718,16 +810,35 @@ void http_server_poll(void)
                 printf("[HTTP] TCP client connected\n");
                 http_client_connected = true;
                 http_rx_diagnostic_due = make_timeout_time_ms(1000);
+                http_idle_deadline =
+                    make_timeout_time_ms(HTTP_KEEP_ALIVE_TIMEOUT_MS);
             }
+
+            if (http_disconnect_started)
+                break;
 
             /* A browser is connected. Append whatever arrived since last time. */
             uint16_t available = getSn_RX_RSR(HTTP_SOCKET);
             if (time_reached(http_rx_diagnostic_due))
             {
-                printf("[HTTP] waiting for request data (RX=%u, state=0x%02X)\n",
+                printf("[HTTP] keep-alive idle (RX=%u, state=0x%02X)\n",
                        (unsigned)available,
                        (unsigned)getSn_SR(HTTP_SOCKET));
-                http_rx_diagnostic_due = make_timeout_time_ms(1000);
+                http_rx_diagnostic_due = make_timeout_time_ms(5000);
+            }
+
+            if (time_reached(http_idle_deadline))
+            {
+                printf("[HTTP] keep-alive expired; closing idle client\n");
+                http_disconnect_started = true;
+                int8_t result = disconnect(HTTP_SOCKET);
+                if (result != SOCK_OK && result != SOCK_BUSY)
+                {
+                    printf("[HTTP] idle client disconnect failed: %d\n",
+                           (int)result);
+                    close(HTTP_SOCKET);
+                }
+                break;
             }
 
             if (available > 0)
@@ -735,10 +846,10 @@ void http_server_poll(void)
                 size_t room = sizeof(request_buffer) - request_length - 1u;
                 if (room == 0)
                 {
-                    /* Overrun: answer with what we have and start over. */
-                    site_dispatch();
+                    site_send_status(400, "HTTP request is too large.");
                     request_length = 0;
-                    disconnect(HTTP_SOCKET);
+                    http_idle_deadline =
+                        make_timeout_time_ms(HTTP_KEEP_ALIVE_TIMEOUT_MS);
                     break;
                 }
 
@@ -751,6 +862,8 @@ void http_server_poll(void)
                     printf("[HTTP] received %ld request bytes\n", (long)received);
                     request_length += (size_t)received;
                     request_buffer[request_length] = '\0';
+                    http_idle_deadline =
+                        make_timeout_time_ms(HTTP_KEEP_ALIVE_TIMEOUT_MS);
 
                     if (site_request_complete())
                     {
@@ -758,11 +871,8 @@ void http_server_poll(void)
                                (unsigned)request_length);
                         site_dispatch();
                         request_length = 0;
-
-                        /* Hand the socket back so it returns to LISTEN and the
-                         * next request - a page reload, or the next button -
-                         * can be accepted. */
-                        disconnect(HTTP_SOCKET);
+                        http_idle_deadline =
+                            make_timeout_time_ms(HTTP_KEEP_ALIVE_TIMEOUT_MS);
                     }
                 }
                 else
@@ -778,7 +888,17 @@ void http_server_poll(void)
         case SOCK_CLOSE_WAIT:
             http_client_connected = false;
             request_length = 0;
-            disconnect(HTTP_SOCKET);
+            if (!http_disconnect_started)
+            {
+                int8_t result = disconnect(HTTP_SOCKET);
+                http_disconnect_started = true;
+                if (result != SOCK_OK && result != SOCK_BUSY)
+                {
+                    printf("[HTTP] client disconnect failed: %d\n",
+                           (int)result);
+                    close(HTTP_SOCKET);
+                }
+            }
             break;
 
         case SOCK_CLOSED:
