@@ -43,9 +43,9 @@
 #define RADIO_CHANNEL     0 //Operates at 433mhz because manual specifies FREQ = 410 MHZ + CHAN MHZ
 #define E32_BROADCAST     0xFFFFu
 
-/* Control panel outputs driven by . */
-#define OUTPUT_FIRST_PIN  10
-#define OUTPUT_LAST_PIN   13
+/* Control panel outputs; kept clear of W5500 SPI1 pins 12-15. */
+#define OUTPUT_FIRST_PIN  2
+#define OUTPUT_LAST_PIN   5
 
 /* Creation date used to build the global address. */
 #define NODE_CREATION_YEAR  2026
@@ -95,10 +95,10 @@
 
 /* Replace these placeholders with the FTP server's connection details. */
 static ftp_client_t node_ftp = {
-    .server_ip = "192.168.12.103",
+    .server_ip = "192.168.12.109",
     .port = 21,
-    .username = "XXXX",
-    .password = "XXX",
+    .username = "baratony",
+    .password = "zhz86603",
     .debug = 1,
 };
 
@@ -112,7 +112,7 @@ static bool shared_secret_valid;
 
 /* shared_secret is only meaningful together with the node it belongs to:
  * there is exactly one exchange in flight at a time, so the peer has to be
- * remembered next to it. A private letter can only be opened by that node. */
+ * remembered next to it. A private letter cauart0n only be opened by that node. */
 static uint32_t shared_secret_peer;
 
 /* A zero bignum to hand to Respond_To_Private_Message when the letter did not
@@ -2044,7 +2044,11 @@ void second_core_code(void)
         if (attempt > 0)
         {
             sleep_ms(1000);
+#if USING_FTP_SERVER
             printf("[CORE 1] Attempting to connect to the FTP server again.\n");
+#else
+            printf("[CORE 1] Attempting to initialize the microSD card again.\n");
+#endif
         }
 
         network_lock_enter();
@@ -2056,16 +2060,24 @@ void second_core_code(void)
 
     if (!ftp_ready)
     {
+#if USING_FTP_SERVER
         if (ftp_connected)
             printf("[CORE 1] FTP login failed; check the server credentials.\n");
         else
             printf("[CORE 1] FTP connection failed; check the server address and network.\n");
+#else
+        printf("[CORE 1] microSD storage initialization failed.\n");
+#endif
 
         multicore_fifo_push_blocking(FTP_STARTUP_FAILED);
         return;
     }
 
+#if USING_FTP_SERVER
     printf("[CORE 1] FTP connection successful.\n");
+#else
+    printf("[CORE 1] microSD storage is ready.\n");
+#endif
     multicore_fifo_push_blocking(FTP_STARTUP_READY);
     printf("[CORE 1] Checking if RSA key generation is necessary.\n");
 
@@ -2318,11 +2330,11 @@ int main(void)
     mpz_init(shared_secret_empty);
 
     ethernet_w5500_config_t w5500 = {
-        .spi = spi0,
-        .miso_pin = 16,
-        .cs_pin = 17,
-        .sck_pin = 18,
-        .mosi_pin = 19,
+        .spi = spi1,
+        .miso_pin = 12,
+        .cs_pin = 13,
+        .sck_pin = 14,
+        .mosi_pin = 15,
         .reset_pin = 20,
     };
 
@@ -2435,7 +2447,11 @@ int main(void)
             if (ftp_startup_status == FTP_STARTUP_FAILED)
             {
                 core1_startup_failed = true;
+#if USING_FTP_SERVER
                 printf("[CORE 0] FTP startup failed; HTTP service remains active.\n");
+#else
+                printf("[CORE 0] Storage startup failed; HTTP service remains active.\n");
+#endif
             }
             ftp_startup_status_reported = true;
         }

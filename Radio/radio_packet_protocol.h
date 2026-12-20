@@ -51,7 +51,7 @@
 /* The epoch is hard-coded and NEVER changes: it is baked into every global
  * address that has ever been handed out, so changing it would invalidate all
  * existing nodes. Keep it fixed forever. */
-#define RADIO_EPOCH_YEAR  2021
+#define RADIO_EPOCH_YEAR  2020
 #define RADIO_EPOCH_MONTH 1
 #define RADIO_EPOCH_DAY   1
 

@@ -65,16 +65,20 @@ nav {
     gap: 6px;
 }
 
-nav button {
+nav button,
+nav .nav-link {
+    display: inline-block;
     padding: 10px 16px;
     color: var(--gold-light);
     background: transparent;
     border: 1px solid var(--border);
     font: inherit;
     cursor: pointer;
+    text-decoration: none;
 }
 
-nav button:hover {
+nav button:hover,
+nav .nav-link:hover {
     background: var(--brown);
     border-color: var(--gold);
 }
@@ -125,12 +129,7 @@ nav button:hover {
     padding: 12px 10px;
     margin-bottom: 3px;
     color: var(--text);
-    cursor: pointer;
     border-left: 3px solid transparent;
-}
-
-.folder:hover {
-    background: var(--panel-light);
 }
 
 .folder.active {
@@ -432,7 +431,8 @@ footer {
         padding-right: 18px;
     }
 
-    nav button {
+    nav button,
+    nav .nav-link {
         padding: 8px;
         font-size: 12px;
     }
@@ -449,7 +449,7 @@ footer {
     </div>
 
     <nav>
-        <button onclick="showFolder('inbox')">Home</button>
+        <a class="nav-link" href="/index.html">Home</a>
         <button onclick="refreshSiteData()">Refresh Site Data</button>
         <button onclick="openCompose()">Compose</button>
         <span id="siteRefreshStatus" role="status" aria-live="polite"></span>
@@ -465,18 +465,12 @@ footer {
 
         <div class="sidebar-heading">Mailbox</div>
 
-        <div class="folder active" id="inboxFolder"
-             onclick="showFolder('inbox')">
+        <div class="folder active">
             Inbox
         </div>
 
-        <div class="folder" id="allFolder"
-             onclick="showFolder('all')">
-            All Messages
-        </div>
-
         <div class="sidebar-note">
-            Better to send a message than to keep it in your heart.
+            Your inbox holds all letters received by this node.
         </div>
     </aside>
 
@@ -544,7 +538,6 @@ footer {
 <script>
 let messages = [];
 let selectedMessage = null;
-let currentFolder = "inbox";
 
 async function loadMessages() {
     const list = document.getElementById("emailList");
@@ -656,15 +649,6 @@ function renderInbox() {
     document.getElementById("messageCount").textContent =
         messages.length + " letters";
 
-    document.getElementById("listTitle").textContent =
-        currentFolder === "all" ? "All Messages" : "Inbox";
-
-    document.getElementById("inboxFolder")
-        .classList.toggle("active", currentFolder === "inbox");
-
-    document.getElementById("allFolder")
-        .classList.toggle("active", currentFolder === "all");
-
     if (messages.length === 0) {
         list.innerHTML =
             '<div class="empty-inbox">No letters have arrived.</div>';
@@ -754,15 +738,6 @@ function showEmptyViewer() {
     placeholder.textContent = "No letter selected.";
 
     document.getElementById("messageViewer").appendChild(placeholder);
-}
-
-function showFolder(folder) {
-    currentFolder = folder;
-    renderInbox();
-
-    if (messages.length > 0 && !selectedMessage) {
-        selectMessage(messages[0].id);
-    }
 }
 
 function openCompose() {

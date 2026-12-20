@@ -21,8 +21,6 @@
  * W5500, so every caller in main() wraps these calls in network_lock.
  * ==========================================================================*/
 #include "ftp_client.h"
-#include "wizchip_conf.h"
-#include "socket.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -30,14 +28,193 @@
 
 #include "pico/stdlib.h"
 
+#ifndef USING_FTP_SERVER
+#define USING_FTP_SERVER 0
+#endif
+
+#if USING_FTP_SERVER
+#include "wizchip_conf.h"
+#include "socket.h"
+
 #define FTP_REPLY_TIMEOUT_MS       5000u
 #define FTP_DATA_IDLE_TIMEOUT_MS  10000u
 #define FTP_SEND_IDLE_TIMEOUT_MS  10000u
 #define FTP_SESSION_RETRIES          3u
 
 static bool ftp_session_authenticated;
+#else
+#include "ff.h"
+#include "hw_config.h"
+#include "sd_card.h"
+
+#define SD_FILE_TRANSFER_CHUNK_SIZE 1024u
+
+static bool sd_filesystem_mounted;
+
+static bool sd_storage_initialize(void)
+{
+    sd_card_t *card = sd_get_by_num(0);
+    if (card == NULL)
+    {
+        printf("[SD] No SD card hardware configuration is available\n");
+        return false;
+    }
+
+    if (sd_filesystem_mounted)
+        return true;
+
+    FRESULT result = f_mount(&card->fatfs, card->pcName, 1);
+    if (result != FR_OK)
+    {
+        printf("[SD] Could not mount %s (FatFs error %d)\n",
+               card->pcName,
+               (int)result);
+        return false;
+    }
+
+    sd_filesystem_mounted = true;
+    return true;
+}
+
+static bool sd_make_path(const char *filename, char *path, size_t path_size)
+{
+    if (filename == NULL || filename[0] == '\0')
+        return false;
+
+    while (*filename == '/')
+        ++filename;
+    if (filename[0] == '0' && filename[1] == ':')
+    {
+        filename += 2;
+        while (*filename == '/')
+            ++filename;
+    }
+
+    if (*filename == '\0')
+        return false;
+
+    const char *segment = filename;
+    for (const char *cursor = filename;; ++cursor)
+    {
+        if (*cursor == '/' || *cursor == '\0')
+        {
+            if (cursor - segment == 2 &&
+                segment[0] == '.' && segment[1] == '.')
+                return false;
+            if (*cursor == '\0')
+                break;
+            segment = cursor + 1;
+        }
+    }
+
+    int written = snprintf(path, path_size, "0:/%s", filename);
+    return written > 0 && (size_t)written < path_size;
+}
+
+static bool sd_download(const char *filename,
+                        void (*write_cb)(uint8_t *data, uint16_t len))
+{
+    char path[256];
+    FIL file;
+    uint8_t data[SD_FILE_TRANSFER_CHUNK_SIZE];
+    bool success = true;
+
+    if (write_cb == NULL || !sd_make_path(filename, path, sizeof(path)) ||
+        !sd_storage_initialize())
+        return false;
+
+    FRESULT result = f_open(&file, path, FA_READ);
+    if (result != FR_OK)
+    {
+        printf("[SD] Could not open %s for reading (FatFs error %d)\n",
+               path,
+               (int)result);
+        return false;
+    }
+
+    for (;;)
+    {
+        UINT bytes_read = 0;
+        result = f_read(&file, data, sizeof(data), &bytes_read);
+        if (result != FR_OK)
+        {
+            printf("[SD] Read failed for %s (FatFs error %d)\n",
+                   path,
+                   (int)result);
+            success = false;
+            break;
+        }
+        if (bytes_read == 0)
+            break;
+
+        write_cb(data, (uint16_t)bytes_read);
+    }
+
+    result = f_close(&file);
+    if (result != FR_OK)
+    {
+        printf("[SD] Closing %s after reading failed (FatFs error %d)\n",
+               path,
+               (int)result);
+        success = false;
+    }
+    return success;
+}
+
+static bool sd_upload(const char *filename, const uint8_t *data, uint32_t len)
+{
+    char path[256];
+    FIL file;
+    uint32_t offset = 0;
+    bool success = true;
+
+    if ((data == NULL && len != 0) ||
+        !sd_make_path(filename, path, sizeof(path)) ||
+        !sd_storage_initialize())
+        return false;
+
+    FRESULT result = f_open(&file, path, FA_CREATE_ALWAYS | FA_WRITE);
+    if (result != FR_OK)
+    {
+        printf("[SD] Could not open %s for writing (FatFs error %d)\n",
+               path,
+               (int)result);
+        return false;
+    }
+
+    while (offset < len)
+    {
+        UINT chunk_size = (len - offset) > SD_FILE_TRANSFER_CHUNK_SIZE
+                              ? SD_FILE_TRANSFER_CHUNK_SIZE
+                              : (UINT)(len - offset);
+        UINT bytes_written = 0;
+        result = f_write(&file, data + offset, chunk_size, &bytes_written);
+        if (result != FR_OK || bytes_written != chunk_size)
+        {
+            printf("[SD] Write failed for %s (FatFs error %d)\n",
+                   path,
+                   (int)result);
+            success = false;
+            break;
+        }
+        offset += bytes_written;
+    }
+
+    result = f_close(&file);
+    if (result != FR_OK)
+    {
+        printf("[SD] Closing %s after writing failed (FatFs error %d)\n",
+               path,
+               (int)result);
+        success = false;
+    }
+    return success;
+}
+#endif
 
 /* --- the three primitives everything else is built from ------------------ */
+
+#if USING_FTP_SERVER
 
 /* Write exactly len bytes, coping with short writes while bounding the time
 * spent without progress so a stalled FTP transfer cannot hold the W5500
@@ -192,8 +369,14 @@ static int ftp_read_reply(int sock, char *out, int maxlen, uint8_t debug)
 /* Open the CONTROL connection (socket 0) to the server named in the struct.
  * Called once from second_core_code() before anything else FTP-related runs;
  * if it fails, the node cannot join the mesh at all and Core 1 returns. */
+#endif
+
 bool ftp_connect(ftp_client_t *ftp)
 {
+#if !USING_FTP_SERVER
+    (void)ftp;
+    return sd_storage_initialize();
+#else
     uint8_t ip[4];
     char buf[256];
 
@@ -229,12 +412,17 @@ bool ftp_connect(ftp_client_t *ftp)
     }
 
     return true;
+#endif
 }
 
 /* Send USER/PASS and confirm the server accepted them. Some servers answer
  * USER with 331 'send the password', while others return 230 immediately. */
 bool ftp_login(ftp_client_t *ftp)
 {
+#if !USING_FTP_SERVER
+    (void)ftp;
+    return sd_storage_initialize();
+#else
     char buf[256];
 
     ftp_session_authenticated = false;
@@ -270,7 +458,10 @@ bool ftp_login(ftp_client_t *ftp)
     if (!ftp_session_authenticated && ftp->debug)
         printf("[FTP] PASS was rejected (reply code %d)\n", code);
     return ftp_session_authenticated;
+#endif
 }
+
+#if USING_FTP_SERVER
 
 /* A failed RETR may leave a late completion reply on the control socket. Drop
  * both sockets and establish a fresh authenticated session so later ledger
@@ -439,6 +630,7 @@ static int ftp_enter_pasv(ftp_client_t *ftp, uint8_t *ip, uint16_t *port)
     return -1;
 }
 
+#endif
 
 /* -------------------------------------------------------------------------
  * THE TWO OPERATIONS EVERY PROTOCOL HANDLER IN radio.c USES
@@ -451,6 +643,10 @@ bool ftp_download(ftp_client_t *ftp,
                   const char *remote_file,
                   void (*write_cb)(uint8_t *data, uint16_t len))
 {
+#if !USING_FTP_SERVER
+    (void)ftp;
+    return sd_download(remote_file, write_cb);
+#else
     enum
     {
         FTP_DOWNLOAD_RETRIES = 3
@@ -600,6 +796,7 @@ bool ftp_download(ftp_client_t *ftp,
     }
 
     return false;
+#endif
 }
 
 
@@ -611,6 +808,10 @@ bool ftp_upload(ftp_client_t *ftp,
                 uint8_t *data,
                 uint32_t len)
 {
+#if !USING_FTP_SERVER
+    (void)ftp;
+    return sd_upload(remote_file, data, len);
+#else
     char buf[256];
     uint8_t ip[4];
     uint16_t port;
@@ -708,12 +909,16 @@ bool ftp_upload(ftp_client_t *ftp,
     }
 
     return true;
+#endif
 }
 
 /* End the session and release the control socket. radio.c calls this when an
  * upload fails, so the next attempt reconnects from scratch. */
 void ftp_disconnect(ftp_client_t *ftp)
 {
+#if !USING_FTP_SERVER
+    (void)ftp;
+#else
     if (ftp_session_authenticated)
         ftp_send_cmd(FTP_CTRL_SOCKET, "QUIT");
 
@@ -723,4 +928,5 @@ void ftp_disconnect(ftp_client_t *ftp)
 
     close(FTP_CTRL_SOCKET);
     ftp_session_authenticated = false;
+#endif
 }

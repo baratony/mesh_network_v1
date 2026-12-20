@@ -30,12 +30,32 @@ include(pico_sdk_import.cmake)
 
 project(mesh_network_v1 C CXX ASM)
 
+option(USING_FTP_SERVER "Use the FTP server instead of the onboard SD card" OFF)
+
+if(USING_FTP_SERVER)
+    message(STATUS "Storage backend: FTP server")
+else()
+    message(STATUS "Storage backend: microSD card")
+endif()
+
+set(MICROSD_SPI0_MISO_GPIO 16 CACHE STRING "microSD SPI0 MISO GPIO")
+set(MICROSD_SPI0_MOSI_GPIO 19 CACHE STRING "microSD SPI0 MOSI GPIO")
+set(MICROSD_SPI0_SCK_GPIO 18 CACHE STRING "microSD SPI0 SCK GPIO")
+set(MICROSD_SPI0_CS_GPIO 17 CACHE STRING "microSD SPI0 chip-select GPIO")
+
 set(PICO_MBEDTLS_CONFIG_FILE
     "${CMAKE_CURRENT_LIST_DIR}/mbedtls_config.h"
 )
 
 # Initialise the Raspberry Pi Pico SDK
 pico_sdk_init()
+
+if(NOT USING_FTP_SERVER)
+    add_subdirectory(
+        Ethernet_FTP/SD_Card/no-OS-FatFS-SD-SPI-RPi-Pico/FatFs_SPI
+        "${CMAKE_CURRENT_BINARY_DIR}/FatFs_SPI"
+    )
+endif()
 
 add_library(ethernet_setup STATIC
     Ethernet_FTP/ethernet_setup.c
@@ -73,9 +93,22 @@ add_executable(mesh_network_v1
     Cryptographic_Functions/mini-gmp.c
 )
 
+if(NOT USING_FTP_SERVER)
+    target_sources(mesh_network_v1 PRIVATE
+        Ethernet_FTP/sd_card_hw_config.c
+    )
+    target_compile_definitions(mesh_network_v1 PRIVATE
+        MICROSD_SPI0_MISO_GPIO=${MICROSD_SPI0_MISO_GPIO}
+        MICROSD_SPI0_MOSI_GPIO=${MICROSD_SPI0_MOSI_GPIO}
+        MICROSD_SPI0_SCK_GPIO=${MICROSD_SPI0_SCK_GPIO}
+        MICROSD_SPI0_CS_GPIO=${MICROSD_SPI0_CS_GPIO}
+    )
+endif()
+
 option(RADIO_DEBUG_RX_BYTES "Print received radio packet bytes" TRUE)
 target_compile_definitions(mesh_network_v1 PRIVATE
     RADIO_DEBUG_RX_BYTES=$<BOOL:${RADIO_DEBUG_RX_BYTES}>
+    USING_FTP_SERVER=$<BOOL:${USING_FTP_SERVER}>
 )
 
 pico_set_program_name(mesh_network_v1 "mesh_network_v1")
@@ -100,6 +133,10 @@ target_link_libraries(mesh_network_v1
     pico_flash
     pico_mbedtls
     pico_rand)
+
+if(NOT USING_FTP_SERVER)
+    target_link_libraries(mesh_network_v1 FatFs_SPI)
+endif()
 
 # Add the standard include files to the build
 target_include_directories(mesh_network_v1 PRIVATE
