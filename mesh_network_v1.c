@@ -61,6 +61,8 @@
  * nothing in the program can connect it later, so the only useful answer is
  * to try again a few times and then say so. */
 #define JOIN_MESH_ATTEMPTS 5
+#define PRIVATE_SECRET_CACHE_SIZE 2u
+#define PRIVATE_SECRET_CACHE_TTL_US (7ULL * 60ULL * 1000000ULL)
 
 /* ---------------------------------------------------------------------------
  * 1b. The numbers the home page shows
@@ -107,17 +109,22 @@ static uint16_t node_local_address;
 
 static mpz_t rsa_private_exponent;
 static mpz_t rsa_public_modulus;
+/* Temporary output for the DH handlers; successful exchanges move it into
+ * the bounded per-peer cache and clear it. */
 static mpz_t shared_secret;
-static bool shared_secret_valid;
 
-/* shared_secret is only meaningful together with the node it belongs to:
- * there is exactly one exchange in flight at a time, so the peer has to be
- * remembered next to it. A private letter cauart0n only be opened by that node. */
-static uint32_t shared_secret_peer;
+typedef struct
+{
+    uint32_t peer;
+    uint64_t last_used_us;
+    bool valid;
+    mpz_t secret;
+} private_secret_cache_entry_t;
 
-/* A zero bignum to hand to Respond_To_Private_Message when the letter did not
- * come from the node this shared secret belongs to. The handler rejects a
- * non-positive secret, so an unrelated letter is simply not opened. */
+static private_secret_cache_entry_t private_secret_cache[PRIVATE_SECRET_CACHE_SIZE];
+
+/* A zero bignum to hand to Respond_To_Private_Message when no cached key
+ * exists for the sender. The handler rejects a non-positive secret. */
 static mpz_t shared_secret_empty;
 
 /* The W5500 is shared between the two cores: Core 0 answers HTTP requests
@@ -138,6 +145,96 @@ static void network_lock_exit(void)  { mutex_exit(&network_lock); }
 static bool network_lock_try_enter(void)
 {
     return mutex_try_enter(&network_lock, NULL);
+}
+
+static void private_secret_cache_expire(uint64_t now_us)
+{
+    for (size_t i = 0; i < PRIVATE_SECRET_CACHE_SIZE; ++i)
+    {
+        private_secret_cache_entry_t *entry = &private_secret_cache[i];
+
+        if (entry->valid &&
+            now_us - entry->last_used_us >= PRIVATE_SECRET_CACHE_TTL_US)
+        {
+            entry->valid = false;
+            entry->peer = 0;
+            entry->last_used_us = 0;
+            mpz_set_ui(entry->secret, 0);
+        }
+    }
+}
+
+static mpz_ptr private_secret_cache_get(uint32_t peer)
+{
+    uint64_t now_us = to_us_since_boot(get_absolute_time());
+    private_secret_cache_expire(now_us);
+
+    for (size_t i = 0; i < PRIVATE_SECRET_CACHE_SIZE; ++i)
+    {
+        private_secret_cache_entry_t *entry = &private_secret_cache[i];
+
+        if (entry->valid && entry->peer == peer && mpz_sgn(entry->secret) > 0)
+        {
+            entry->last_used_us = now_us;
+            return entry->secret;
+        }
+    }
+
+    return NULL;
+}
+
+static void private_secret_cache_store(uint32_t peer, mpz_srcptr secret)
+{
+    if (mpz_sgn(secret) <= 0)
+        return;
+
+    uint64_t now_us = to_us_since_boot(get_absolute_time());
+    private_secret_cache_expire(now_us);
+
+    size_t slot = PRIVATE_SECRET_CACHE_SIZE;
+
+    for (size_t i = 0; i < PRIVATE_SECRET_CACHE_SIZE; ++i)
+    {
+        private_secret_cache_entry_t *entry = &private_secret_cache[i];
+
+        if (entry->valid && entry->peer == peer)
+        {
+            slot = i;
+            break;
+        }
+        if (!entry->valid && slot == PRIVATE_SECRET_CACHE_SIZE)
+            slot = i;
+    }
+
+    if (slot == PRIVATE_SECRET_CACHE_SIZE)
+    {
+        slot = 0;
+        for (size_t i = 1; i < PRIVATE_SECRET_CACHE_SIZE; ++i)
+        {
+            if (private_secret_cache[i].last_used_us <
+                private_secret_cache[slot].last_used_us)
+                slot = i;
+        }
+    }
+
+    private_secret_cache_entry_t *entry = &private_secret_cache[slot];
+    mpz_set(entry->secret, secret);
+    entry->peer = peer;
+    entry->last_used_us = now_us;
+    entry->valid = true;
+}
+
+static bool private_secret_cache_has_any(void)
+{
+    private_secret_cache_expire(to_us_since_boot(get_absolute_time()));
+
+    for (size_t i = 0; i < PRIVATE_SECRET_CACHE_SIZE; ++i)
+    {
+        if (private_secret_cache[i].valid)
+            return true;
+    }
+
+    return false;
 }
 
 enum
@@ -348,7 +445,7 @@ static void handle_data_packet(const radio_packet_t *packet)
 
     /* Payload format used when the packet is encrypted:
      *   nonce (12) + ciphertext + tag (16) */
-    if ((packet->flags & RADIO_FLAG_ENCRYPTED) && shared_secret_valid)
+    if (packet->flags & RADIO_FLAG_ENCRYPTED)
     {
         if (packet->length < 12u + 16u)
         {
@@ -356,8 +453,16 @@ static void handle_data_packet(const radio_packet_t *packet)
             return;
         }
 
+        mpz_ptr secret = private_secret_cache_get(packet->source);
+        if (secret == NULL)
+        {
+            printf("[RADIO] No cached key for encrypted data from %08lX\n",
+                   (unsigned long)packet->source);
+            return;
+        }
+
         uint8_t key[32];
-        mpz_to_fixed_be(shared_secret, key, sizeof(key));
+        mpz_to_fixed_be(secret, key, sizeof(key));
 
         const uint8_t *nonce = packet->data;
         const uint8_t *ciphertext = packet->data + 12u;
@@ -435,7 +540,7 @@ static void handle_get_status(const radio_packet_t *packet)
     }
 
     status[6] = neighbor_count;
-    status[7] = shared_secret_valid ? 1u : 0u;
+    status[7] = private_secret_cache_has_any() ? 1u : 0u;
 
     send_reply(packet, RADIO_CMD_GET_STATUS, status, sizeof(status));
 }
@@ -721,8 +826,8 @@ static void dispatch_packet(const radio_packet_t *packet)
                                                rsa_public_modulus,
                                                shared_secret))
             {
-                shared_secret_valid = true;
-                shared_secret_peer = packet->source;
+                private_secret_cache_store(packet->source, shared_secret);
+                mpz_set_ui(shared_secret, 0);
             }
             break;
 
@@ -743,10 +848,10 @@ static void dispatch_packet(const radio_packet_t *packet)
                                                 rsa_public_modulus,
                                                 shared_secret))
             {
-                shared_secret_valid = true;
-                shared_secret_peer = packet->source;
+                private_secret_cache_store(packet->source, shared_secret);
+                mpz_set_ui(shared_secret, 0);
                 printf("[DH] Shared secret accepted for peer %08lX\n",
-                       (unsigned long)shared_secret_peer);
+                       (unsigned long)packet->source);
             }
             else
                 printf("[DH] Response fragment processed; exchange not yet "
@@ -768,17 +873,17 @@ static void dispatch_packet(const radio_packet_t *packet)
 
         /* --- the two message types the control panel can send ---------- */
         case RADIO_CMD_PRIVATE_MESSAGE:
-
+        {
             printf("[Core 1] Private Message Response\n");
 
+            mpz_ptr secret = private_secret_cache_get(packet->source);
             Respond_To_Private_Message(node_global_address,
                                        &radio,
                                        &node_ftp,
                                        packet,
-                                       (packet->source == shared_secret_peer)
-                                           ? shared_secret
-                                           : shared_secret_empty);
+                                       secret != NULL ? secret : shared_secret_empty);
             break;
+        }
 
         case RADIO_CMD_PUBLIC_MESSAGE:
 
@@ -1072,11 +1177,9 @@ static bool join_mesh_as_new_node(void)
  * A queued action is only reported as done when the other node actually
  * answered. What each button does:
  *
- *   Post Office "Send"    -> Find_Shortest_Global_Route to the addressee
- *                         -> Create_DH_Exchange_Packet along that route
- *                         -> wait until the peer's half of the exchange is
- *                            received and dispatch_packet() confirms the
- *                            shared secret
+ *   Post Office "Send"    -> reuse a cached DH secret if available (2 peers,
+ *                            seven-minute idle timeout); otherwise run a DH
+ *                            exchange with the addressee
  *                         -> Send_Private_Message, which waits for the
  *                            addressee's acknowledgement
  *
@@ -1542,7 +1645,7 @@ static bool start_dh_exchange_with(uint32_t peer)
  * The answer is not read here: it is handed to dispatch_packet() exactly like
  * every other packet, so the node keeps answering the mesh while it waits and
  * the shared secret is derived by Respond_To_DH_Exchange_Response. The
- * exchange counts as confirmed only when that handler stored a secret for
+ * exchange counts as confirmed only when that handler cached a secret for
  * THIS peer. */
 static bool await_shared_secret_with(uint32_t peer)
 {
@@ -1571,9 +1674,7 @@ static bool await_shared_secret_with(uint32_t peer)
                    (unsigned int)packet.sequence);
         }
 
-        if (shared_secret_valid &&
-            shared_secret_peer == peer &&
-            mpz_sgn(shared_secret) > 0)
+        if (private_secret_cache_get(peer) != NULL)
         {
             printf("[SITE] Usable shared secret is ready for %08lX\n",
                    (unsigned long)peer);
@@ -1583,10 +1684,8 @@ static bool await_shared_secret_with(uint32_t peer)
         if (time_reached(progress_due))
         {
             printf("[SITE] Still waiting for DH response from %08lX "
-                   "(secret_valid=%u peer=%08lX)\n",
-                   (unsigned long)peer,
-                   shared_secret_valid ? 1u : 0u,
-                   (unsigned long)shared_secret_peer);
+                   "(no cached secret yet)\n",
+                   (unsigned long)peer);
             progress_due = make_timeout_time_ms(2000u);
         }
 
@@ -1598,7 +1697,7 @@ static bool await_shared_secret_with(uint32_t peer)
     return false;
 }
 
-/* The whole private-letter pipeline: route, exchange, confirm, send. */
+/* The whole private-letter pipeline: reuse or establish a key, then send. */
 static void run_private_letter(void)
 {
     uint32_t target;
@@ -1616,29 +1715,42 @@ static void run_private_letter(void)
         return;
     }
 
-    /* A new exchange replaces the secret we hold: there is room for exactly
-     * one pair at a time, so the old one is dropped before a new one starts.
-     * Waiting for a fresh confirmation is also the only way to tell this
-     * exchange apart from an identical one that finished earlier. */
-    shared_secret_valid = false;
-    shared_secret_peer = 0;
-    mpz_set_ui(shared_secret, 0);
-
-    printf("[SITE] Starting DH exchange with %08lX for private letter\n",
-           (unsigned long)target);
-    if (!start_dh_exchange_with(target))
+    mpz_ptr secret = private_secret_cache_get(target);
+    if (secret == NULL)
     {
-        printf("[SITE] Could not start DH exchange with %08lX\n",
+        /* Clear the temporary result so only a newly completed exchange can
+         * populate the cache entry for this recipient. */
+        mpz_set_ui(shared_secret, 0);
+
+        printf("[SITE] Starting DH exchange with %08lX for private letter\n",
                (unsigned long)target);
-        return;
+        if (!start_dh_exchange_with(target))
+        {
+            printf("[SITE] Could not start DH exchange with %08lX\n",
+                   (unsigned long)target);
+            return;
+        }
+
+        if (!await_shared_secret_with(target))
+        {
+            printf("[SITE] DH exchange with %08lX did not produce a usable secret; "
+                   "private letter not sent\n",
+                   (unsigned long)target);
+            return;
+        }
+
+        secret = private_secret_cache_get(target);
+        if (secret == NULL)
+        {
+            printf("[SITE] Cached secret for %08lX expired before sending\n",
+                   (unsigned long)target);
+            return;
+        }
     }
-
-    if (!await_shared_secret_with(target))
+    else
     {
-        printf("[SITE] DH exchange with %08lX did not produce a usable secret; "
-               "private letter not sent\n",
+        printf("[SITE] Reusing cached DH secret for %08lX\n",
                (unsigned long)target);
-        return;
     }
 
     printf("[SITE] Shared secret with %08lX confirmed\n", (unsigned long)target);
@@ -1654,7 +1766,7 @@ static void run_private_letter(void)
     acknowledged = Send_Private_Message(node_global_address,
                                        target,
                                        pending_private_text,
-                                       shared_secret,
+                                       secret,
                                        &radio,
                                        &node_ftp);
     network_lock_exit();
@@ -2323,11 +2435,12 @@ int main(void)
     mutex_init(&network_lock);
 
     /* A zeroed mpz_t is not an initialized one: mini-gmp needs the size and
-     * capacity fields that only mpz_init() sets, so both the real secret and
-     * the empty stand-in have to be initialized before any handler touches
-     * them. */
+     * capacity fields that only mpz_init() sets, so the temporary secret,
+     * cache entries and empty stand-in must be initialized before use. */
     mpz_init(shared_secret);
     mpz_init(shared_secret_empty);
+    for (size_t i = 0; i < PRIVATE_SECRET_CACHE_SIZE; ++i)
+        mpz_init(private_secret_cache[i].secret);
 
     ethernet_w5500_config_t w5500 = {
         .spi = spi1,
