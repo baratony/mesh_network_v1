@@ -298,6 +298,12 @@ static bool dh_result_ack_next_hop_valid;
 static uint16_t radio_message_ack_next_hop_local_address;
 static uint32_t radio_message_ack_previous_hop;
 static bool radio_message_ack_next_hop_valid;
+/* The bewitch commands have their own ACK next-hop memory: a bewitch
+ * fragment may travel at the same time as a private letter or a public post,
+ * and the two must not overwrite each other's remembered route. */
+static uint16_t vp_access_ack_next_hop_local_address;
+static uint32_t vp_access_ack_previous_hop;
+static bool vp_access_ack_next_hop_valid;
 static uint8_t dh_pending_private[RADIO_DH_PRIVATE_SIZE];
 static uint8_t dh_pending_modulus[RADIO_DH_FIELD_SIZE];
 static uint32_t dh_pending_source;
@@ -315,6 +321,19 @@ static uint16_t rsa_relay_last_fragment_offset;
 static uint8_t rsa_relay_last_fragment_length;
 static bool rsa_relay_last_fragment_valid;
 static bool rsa_relay_reassembly_active;
+/* --- BEWITCH state --------------------------------------------------------
+ * The bewitch protocol reuses the mesh's fragmenting machinery, so it needs
+ * its own reassembly slots and its own ACK next-hop memory. Everything here
+ * is only touched on Core 1, inside dispatch_packet(), so no locking is
+ * needed - the same rule every other static in this file follows.
+ *
+ *   vp_request_reassembly_*   -> we are the TARGET of a bewitch request
+ *   vp_result_reassembly_*    -> we are the REQUESTER awaiting our verdict
+ *   vp_access_pending_*       -> the request we sent and whose verdict we await
+ *   vp_access_result_*        -> the last verified verdict, parked for main()
+ *   vp_data_reassembly_*      -> an incoming SEND_VP_DATA command
+ *   vp_auth_trackers[]        -> password failures / lockouts per requester
+ *   vp_granted_peers[]        -> peers this node has granted access to */
 
 /* Forward declarations: the byte helpers are used by almost every function
  * below, including ones defined before them. */
@@ -1628,6 +1647,7 @@ static bool radio_send_fragment_ack(uint32_t global_address,
     uint16_t *next_hop_local_address = NULL;
     bool *next_hop_valid = NULL;
     bool message_fragment = false;
+    bool vp_fragment = false;
     if (fragment->command == RADIO_CMD_SEND_ENCRYPTION_REQUEST)
     {
         next_hop_local_address = &dh_request_ack_next_hop_local_address;
@@ -1651,6 +1671,16 @@ static bool radio_send_fragment_ack(uint32_t global_address,
         next_hop_valid = &radio_message_ack_next_hop_valid;
         message_fragment = true;
     }
+    else if (fragment->command == RADIO_CMD_REQUEST_VIRTUAL_PORT_ACCESS ||
+             fragment->command == RADIO_CMD_SEND_VP_DATA)
+    {
+        /* The bewitch commands keep their own previous-hop memory so a
+         * letter and a command in flight at once do not fight over one
+         * remembered route. */
+        next_hop_local_address = &vp_access_ack_next_hop_local_address;
+        next_hop_valid = &vp_access_ack_next_hop_valid;
+        vp_fragment = true;
+    }
     else
     {
         return false;
@@ -1659,6 +1689,11 @@ static bool radio_send_fragment_ack(uint32_t global_address,
     if (message_fragment &&
         *next_hop_valid &&
         radio_message_ack_previous_hop != reverse_path[1])
+        *next_hop_valid = false;
+
+    if (vp_fragment &&
+        *next_hop_valid &&
+        vp_access_ack_previous_hop != reverse_path[1])
         *next_hop_valid = false;
 
     if (!*next_hop_valid &&
@@ -1673,6 +1708,8 @@ static bool radio_send_fragment_ack(uint32_t global_address,
     *next_hop_valid = true;
     if (message_fragment)
         radio_message_ack_previous_hop = reverse_path[1];
+    if (vp_fragment)
+        vp_access_ack_previous_hop = reverse_path[1];
 
     uint8_t ack_data[RADIO_DH_FRAGMENT_ACK_SIZE];
     radio_write_u16_be(ack_data, offset);
@@ -7391,4 +7428,1575 @@ bool Respond_To_Public_Message(uint32_t global_address,
                                              radio,
                                              ftp,
                                              request);
+}
+
+/* ==========================================================================
+ * BEWITCH - REMOTE VIRTUAL-PORT ACCESS
+ *
+ * The two commands added for this feature and everything around them:
+ *
+ *   RADIO_CMD_REQUEST_VIRTUAL_PORT_ACCESS (0xB5)
+ *       The ask, and the answer, on the same command number. The ask is a
+ *       sealed double layer: the access password is encrypted under the
+ *       TARGET's public key, so only the target - the one holder of the
+ *       matching private exponent - can open it; the ciphertext is then
+ *       SIGNED with the requester's private key, so the target can prove
+ *       who sent it. (Confidentiality comes from the target's public key;
+ *       authenticity comes from the requester's private key. That is the
+ *       only arrangement that gives both properties with the primitives
+ *       this project has.)
+ *       The answer carries a verdict byte and, when the requester is
+ *       locked out, how long the lockout still has to run. It is signed by
+ *       the target so a third node cannot invent a "granted".
+ *
+ *   RADIO_CMD_SEND_VP_DATA (0xB6)
+ *       The command channel. Everything in it is ChaCha20-Poly1305
+ *       encrypted under SHA-256 of the Diffie-Hellman secret the two nodes
+ *       established after the grant - exactly the key the private letters
+ *       use, so the 7-minute cache rule applies unchanged: once the cached
+ *       secret expires, a fresh exchange runs before the next command.
+ *
+ * The permission list is trusted_nodes.txt on the FTP server, one row per
+ * line:  GLOBALADDRESS,access_password
+ * A requester that is not on the list is rejected immediately. A listed
+ * requester that fails the password three times is denied and locked out
+ * for 20 minutes (RADIO_BEWITCH_LOCKOUT_MS); every later attempt while
+ * locked is answered with DENIED_LOCKED and the seconds remaining.
+ * ==========================================================================*/
+
+#define RADIO_TRUSTED_NODES_FILE "trusted_nodes.txt"
+#define RADIO_TRUSTED_NODES_FILE_MAX_SIZE 1024
+#define RADIO_TRUSTED_PASSWORD_MAX 64
+
+/* The sealed inner plaintext: a fixed 36-byte block "BVP:" + the password.
+ * Fixed size keeps the RSA block a single, unambiguous 256-byte number and
+ * lets the target tell a real password from garbage it failed to open. */
+#define RADIO_BEWITCH_ACCESS_MAGIC "BVP:"
+#define RADIO_BEWITCH_ACCESS_PLAIN_SIZE \
+    (sizeof(RADIO_BEWITCH_ACCESS_MAGIC) - 1u + RADIO_BEWITCH_PASSWORD_MAX)
+
+/* The sealed request on the wire: the 256-byte RSA block followed by the
+ * 256-byte signature, laid end to end exactly like a signed DH message. */
+#define RADIO_BEWITCH_ACCESS_BLOCK_SIZE RADIO_RSA_PUBLIC_MODULUS_SIZE
+#define RADIO_BEWITCH_REQUEST_TOTAL_SIZE \
+    (RADIO_BEWITCH_ACCESS_BLOCK_SIZE + RADIO_DH_SIGNATURE_SIZE)
+
+/* The verdict: status byte, two big-endian seconds of remaining lockout,
+ * one reserved byte - then the target's 256-byte signature. */
+#define RADIO_BEWITCH_RESULT_SIZE 4u
+#define RADIO_BEWITCH_RESULT_TOTAL_SIZE \
+    (RADIO_BEWITCH_RESULT_SIZE + RADIO_DH_SIGNATURE_SIZE)
+
+/* A command is capped like a private letter: RADIO_BEWITCH_COMMAND_MAX
+ * (declared in radio.h) keeps the encrypted payload - nonce, ciphertext,
+ * tag - inside RADIO_MESSAGE_MAX, the same ceiling the fragmenter enforces. */
+
+/* One slot per requester for the password counter and the lockout, and one
+ * per granted peer. Eight mirrors RADIO_NEIGHBOR_COUNT_MAX, the mesh's
+ * idea of how many peers one node juggles at once. */
+#define RADIO_BEWITCH_TRACKER_COUNT 8u
+
+/* --- state --------------------------------------------------------------- */
+
+static uint8_t trusted_nodes_file[RADIO_TRUSTED_NODES_FILE_MAX_SIZE + 1];
+static size_t trusted_nodes_file_length;
+static bool trusted_nodes_file_overflow;
+
+typedef struct
+{
+    uint32_t address;
+    uint8_t failures;
+    absolute_time_t locked_until;
+    bool locked;
+} radio_vp_auth_tracker_t;
+
+static radio_vp_auth_tracker_t vp_auth_trackers[RADIO_BEWITCH_TRACKER_COUNT];
+
+/* Peers this node has GRANTED virtual-port access to. A SEND_VP_DATA from
+ * anyone not listed here is dropped, even if it would decrypt: the grant is
+ * what authorises the command channel, the secret only protects it. */
+static uint32_t vp_granted_peers[RADIO_BEWITCH_TRACKER_COUNT];
+static bool vp_granted_valid[RADIO_BEWITCH_TRACKER_COUNT];
+
+/* The request reassembly, used when WE are the target of a bewitch ask. */
+static uint8_t vp_request_reassembly[RADIO_BEWITCH_REQUEST_TOTAL_SIZE];
+static size_t vp_request_reassembly_length;
+static uint32_t vp_request_reassembly_source;
+static uint16_t vp_request_reassembly_sequence;
+static bool vp_request_reassembly_active;
+static uint16_t vp_request_last_fragment_offset;
+static uint16_t vp_request_last_fragment_length;
+static bool vp_request_last_fragment_valid;
+static uint32_t vp_request_completed_source;
+static uint16_t vp_request_completed_sequence;
+static bool vp_request_completed_valid;
+
+/* The verdict reassembly, used when WE are the requester awaiting our own
+ * verdict from a target. */
+static uint8_t vp_result_reassembly[RADIO_BEWITCH_RESULT_TOTAL_SIZE];
+static size_t vp_result_reassembly_length;
+static uint32_t vp_result_reassembly_source;
+static uint16_t vp_result_reassembly_sequence;
+static bool vp_result_reassembly_active;
+static uint16_t vp_result_last_fragment_offset;
+static uint16_t vp_result_last_fragment_length;
+static bool vp_result_last_fragment_valid;
+
+/* The request this node sent and whose verdict it awaits. */
+static uint32_t vp_access_pending_peer;
+static uint16_t vp_access_pending_sequence;
+static bool vp_access_pending_active;
+
+/* The last verified verdict, parked until main() picks it up. */
+static bool vp_access_result_valid;
+static uint32_t vp_access_result_peer;
+static uint8_t vp_access_result_status;
+static uint16_t vp_access_result_lock_seconds;
+
+/* One command in flight on the wire, reassembled here at the target. */
+static uint8_t vp_data_reassembly[RADIO_MESSAGE_MAX];
+static size_t vp_data_reassembly_length;
+static uint32_t vp_data_reassembly_source;
+static uint16_t vp_data_reassembly_sequence;
+static uint32_t vp_data_reassembly_total_length;
+static bool vp_data_reassembly_active;
+static uint16_t vp_data_last_fragment_offset;
+static uint16_t vp_data_last_fragment_length;
+static bool vp_data_last_fragment_valid;
+static bool vp_data_reassembly_complete;
+
+/* Shared scratch: the payload being sent and the plaintext being opened.
+ * Both are used by one operation at a time on Core 1, like every other
+ * buffer in this file. */
+static uint8_t vp_message_payload[RADIO_MESSAGE_MAX];
+
+/* One sequence number per bewitch request this node sends. */
+static uint16_t vp_access_sequence;
+
+/* --- the permission list -------------------------------------------------- */
+
+static void trusted_nodes_file_cb(uint8_t *data, uint16_t length)
+{
+    size_t available = sizeof(trusted_nodes_file) - trusted_nodes_file_length - 1;
+
+    if (length > available)
+    {
+        length = (uint16_t)available;
+        trusted_nodes_file_overflow = true;
+        return;
+    }
+
+    memcpy(&trusted_nodes_file[trusted_nodes_file_length], data, length);
+    trusted_nodes_file_length += length;
+    trusted_nodes_file[trusted_nodes_file_length] = '\0';
+}
+
+/* Fetch trusted_nodes.txt. A missing file is not an error here: it simply
+ * means no node is approved, and every request will be rejected. */
+static bool radio_trusted_nodes_download(ftp_client_t *ftp)
+{
+    trusted_nodes_file_length = 0;
+    trusted_nodes_file_overflow = false;
+    trusted_nodes_file[0] = '\0';
+
+    if (ftp == NULL)
+        return false;
+
+    (void)ftp_download(ftp, RADIO_TRUSTED_NODES_FILE, trusted_nodes_file_cb);
+    return !trusted_nodes_file_overflow;
+}
+
+/* Find the password trusted_nodes.txt assigns to one address. The file is
+ * line-based: GLOBALADDRESS,access_password, and the first row that names
+ * the address wins. */
+static bool radio_trusted_password_for(ftp_client_t *ftp,
+                                       uint32_t address,
+                                       char *password,
+                                       size_t password_size)
+{
+    if (password == NULL || password_size == 0)
+        return false;
+
+    password[0] = '\0';
+
+    if (!radio_trusted_nodes_download(ftp))
+        return false;
+
+    size_t line_start = 0;
+
+    while (line_start < trusted_nodes_file_length)
+    {
+        size_t line_end = line_start;
+        while (line_end < trusted_nodes_file_length &&
+               trusted_nodes_file[line_end] != '\n')
+            ++line_end;
+
+        /* Tolerate a CRLF ledger: the last byte of the row may be the \r. */
+        size_t row_end = line_end;
+        if (row_end > line_start &&
+            trusted_nodes_file[row_end - 1u] == '\r')
+            --row_end;
+
+        const uint8_t *comma = memchr(&trusted_nodes_file[line_start],
+                                      ',',
+                                      row_end - line_start);
+
+        if (comma != NULL)
+        {
+            char address_text[16];
+            size_t address_length =
+                (size_t)(comma - &trusted_nodes_file[line_start]);
+
+            if (address_length > 0 && address_length < sizeof(address_text))
+            {
+                memcpy(address_text,
+                       &trusted_nodes_file[line_start],
+                       address_length);
+                address_text[address_length] = '\0';
+
+                char *end_of_number = NULL;
+                unsigned long value =
+                    strtoul(address_text, &end_of_number, 16);
+
+                if (end_of_number != NULL && *end_of_number == '\0' &&
+                    (uint32_t)value == address)
+                {
+                    size_t password_length = row_end -
+                        ((size_t)(comma - trusted_nodes_file) + 1u);
+
+                    if (password_length >= password_size)
+                        password_length = password_size - 1u;
+
+                    memcpy(password,
+                           comma + 1,
+                           password_length);
+                    password[password_length] = '\0';
+                    return true;
+                }
+            }
+        }
+
+        line_start = line_end + 1u;
+    }
+
+    return false;
+}
+
+/* --- the failure counter and the lockout ---------------------------------- */
+
+/* The tracker for one requester: found, or claimed in a free slot. A lock
+ * whose time has run out is quietly reset, so the counter starts afresh. */
+static radio_vp_auth_tracker_t *radio_vp_tracker_for(uint32_t address)
+{
+    radio_vp_auth_tracker_t *empty = NULL;
+
+    for (size_t i = 0; i < RADIO_BEWITCH_TRACKER_COUNT; ++i)
+    {
+        radio_vp_auth_tracker_t *tracker = &vp_auth_trackers[i];
+
+        if (tracker->address == address)
+        {
+            if (tracker->locked && time_reached(tracker->locked_until))
+            {
+                tracker->locked = false;
+                tracker->failures = 0;
+                tracker->locked_until = make_timeout_time_ms(0);
+            }
+            return tracker;
+        }
+
+        if (tracker->address == 0 && empty == NULL)
+            empty = tracker;
+    }
+
+    if (empty != NULL)
+    {
+        empty->address = address;
+        empty->failures = 0;
+        empty->locked = false;
+        return empty;
+    }
+
+    /* All slots busy: reuse the first one. The mesh is small enough that
+     * this is a corner that should never be hit. */
+    return &vp_auth_trackers[0];
+}
+
+/* --- the grant bookkeeping ------------------------------------------------ */
+
+static void radio_vp_grant_record(uint32_t peer)
+{
+    for (size_t i = 0; i < RADIO_BEWITCH_TRACKER_COUNT; ++i)
+    {
+        if (vp_granted_valid[i] && vp_granted_peers[i] == peer)
+            return;
+    }
+
+    for (size_t i = 0; i < RADIO_BEWITCH_TRACKER_COUNT; ++i)
+    {
+        if (!vp_granted_valid[i])
+        {
+            vp_granted_peers[i] = peer;
+            vp_granted_valid[i] = true;
+            return;
+        }
+    }
+
+    vp_granted_peers[0] = peer;
+    vp_granted_valid[0] = true;
+}
+
+bool radio_bewitch_grant_is_active(uint32_t peer)
+{
+    for (size_t i = 0; i < RADIO_BEWITCH_TRACKER_COUNT; ++i)
+    {
+        if (vp_granted_valid[i] && vp_granted_peers[i] == peer)
+            return true;
+    }
+
+    return false;
+}
+
+/* --- the verdict ---------------------------------------------------------- */
+
+/* Answer one bewitch request: build the verdict, sign it with THIS node's
+ * private key and send it back along the reversed route the ask arrived by.
+ * The verdict reuses the request's sequence number, which is what ties the
+ * two halves of the conversation together at the requester. */
+static bool radio_send_bewitch_verdict(e32_t *radio,
+                                       ftp_client_t *ftp,
+                                       uint32_t source,
+                                       uint32_t destination,
+                                       const uint32_t *route,
+                                       uint8_t route_length,
+                                       uint16_t first_hop_local_address,
+                                       uint16_t sequence,
+                                       uint8_t status,
+                                       uint16_t lock_seconds,
+                                       mpz_t private_rsa_exponent,
+                                       mpz_t rsa_modulus)
+{
+    uint8_t message[RADIO_BEWITCH_RESULT_SIZE];
+    message[0] = status;
+    message[1] = (uint8_t)(lock_seconds >> 8);
+    message[2] = (uint8_t)(lock_seconds & 0xFFu);
+    message[3] = 0;
+
+    static uint8_t signature_input[RADIO_DH_SIGNATURE_CONTEXT_SIZE +
+                                   RADIO_BEWITCH_RESULT_SIZE];
+    static uint8_t signature[RADIO_DH_SIGNATURE_SIZE];
+
+    radio_build_dh_signature_input(RADIO_CMD_REQUEST_VIRTUAL_PORT_ACCESS,
+                                   source,
+                                   destination,
+                                   sequence,
+                                   message,
+                                   sizeof(message),
+                                   signature_input);
+
+    if (!radio_rsa_sign_sha256(signature_input,
+                               sizeof(signature_input),
+                               private_rsa_exponent,
+                               rsa_modulus,
+                               signature))
+        return false;
+
+    return radio_send_dh_signed_message(radio,
+                                        ftp,
+                                        source,
+                                        destination,
+                                        route,
+                                        route_length,
+                                        first_hop_local_address,
+                                        RADIO_CMD_REQUEST_VIRTUAL_PORT_ACCESS,
+                                        sequence,
+                                        message,
+                                        sizeof(message),
+                                        signature);
+}
+
+/* The seconds a lockout still has to run, as the verdict carries it. */
+static uint16_t radio_vp_lockout_seconds_remaining(
+    const absolute_time_t locked_until)
+{
+    /* absolute_time_t is an opaque SDK type; the only legal way to measure
+     * the gap between two of them is absolute_time_diff_us(). */
+    int64_t remaining_us =
+        absolute_time_diff_us(get_absolute_time(), locked_until);
+
+    if (remaining_us <= 0)
+        return 0;
+
+    int64_t seconds = remaining_us / 1000000;
+    if (seconds > 65535)
+        seconds = 65535;
+
+    return (uint16_t)seconds;
+}
+
+/* ==========================================================================
+ * REQUESTER SIDE: send the sealed ask.
+ * ==========================================================================*/
+
+bool Send_Virtual_Port_Access_Request(uint32_t global_address,
+                                      uint32_t target_global_address,
+                                      const char *password,
+                                      mpz_t private_rsa_exponent,
+                                      mpz_t rsa_modulus,
+                                      e32_t *radio,
+                                      ftp_client_t *ftp)
+{
+    if (radio == NULL || ftp == NULL || password == NULL ||
+        global_address == 0 || global_address == RADIO_BROADCAST_ADDRESS ||
+        target_global_address == 0 ||
+        target_global_address == global_address ||
+        target_global_address == RADIO_BROADCAST_ADDRESS ||
+        mpz_sgn(private_rsa_exponent) <= 0 ||
+        mpz_sizeinbase(rsa_modulus, 2) != RADIO_RSA_PUBLIC_MODULUS_BITS)
+    {
+        printf("[BEWITCH] Invalid request parameters\n");
+        return false;
+    }
+
+    size_t password_length = strlen(password);
+
+    if (password_length == 0 || password_length > RADIO_BEWITCH_PASSWORD_MAX)
+    {
+        printf("[BEWITCH] Password length %u is outside the supported "
+               "range 1..%u\n",
+               (unsigned int)password_length,
+               (unsigned int)RADIO_BEWITCH_PASSWORD_MAX);
+        return false;
+    }
+
+    /* The password is stored CSV-style on the target, so the characters
+     * that would break a row never leave this node. */
+    for (size_t i = 0; i < password_length; ++i)
+    {
+        char character = password[i];
+        if (character < 0x20 || character > 0x7E ||
+            character == ',' || character == ' ')
+        {
+            printf("[BEWITCH] Password contains an unusable character\n");
+            return false;
+        }
+    }
+
+    /* 1. Seal the password under the TARGET's public key. Only the holder
+     *    of the matching private exponent can open the block. */
+    mpz_t target_public_exponent;
+    mpz_t target_modulus;
+    mpz_t plain_value;
+    mpz_t cipher_value;
+    mpz_init(target_public_exponent);
+    mpz_init(target_modulus);
+    mpz_init(plain_value);
+    mpz_init(cipher_value);
+
+    /* Static, not stack: Core 1 runs on a small stack and this function
+     * nests into the fragmenter below. Only one bewitch request is ever in
+     * flight on this node, so a single shared buffer is enough. */
+    static uint8_t plain_block[RADIO_BEWITCH_ACCESS_PLAIN_SIZE];
+    static uint8_t cipher_block[RADIO_BEWITCH_ACCESS_BLOCK_SIZE];
+
+    bool success = false;
+
+    if (!radio_load_rsa_public_key(ftp,
+                                   target_global_address,
+                                   target_public_exponent,
+                                   target_modulus))
+    {
+        printf("[BEWITCH] No public key in the ledger for %08lX\n",
+               (unsigned long)target_global_address);
+        goto cleanup;
+    }
+
+    memset(plain_block, 0, sizeof(plain_block));
+    memcpy(plain_block,
+           RADIO_BEWITCH_ACCESS_MAGIC,
+           sizeof(RADIO_BEWITCH_ACCESS_MAGIC) - 1u);
+    memcpy(&plain_block[sizeof(RADIO_BEWITCH_ACCESS_MAGIC) - 1u],
+           password,
+           password_length);
+
+    radio_import_mpz_fixed(plain_value, plain_block, sizeof(plain_block));
+    if (mpz_cmp(plain_value, target_modulus) >= 0)
+    {
+        printf("[BEWITCH] The password block does not fit the target's key\n");
+        goto cleanup;
+    }
+
+    /* C = M^e mod n with the target's public exponent. */
+    RSA_encrypt(cipher_value,
+                target_public_exponent,
+                target_modulus,
+                cipher_value);
+
+    if (!radio_export_mpz_fixed(cipher_value,
+                                cipher_block,
+                                sizeof(cipher_block)))
+        goto cleanup;
+
+    /* 2. Sign the sealed block with OUR private key, so the target can
+     *    prove it came from us and not from an impostor. */
+    uint16_t sequence = ++vp_access_sequence;
+    static uint8_t signature_input[RADIO_DH_SIGNATURE_CONTEXT_SIZE +
+                                   RADIO_BEWITCH_ACCESS_BLOCK_SIZE];
+    static uint8_t signature[RADIO_DH_SIGNATURE_SIZE];
+
+    radio_build_dh_signature_input(RADIO_CMD_REQUEST_VIRTUAL_PORT_ACCESS,
+                                   global_address,
+                                   target_global_address,
+                                   sequence,
+                                   cipher_block,
+                                   sizeof(cipher_block),
+                                   signature_input);
+
+    if (!radio_rsa_sign_sha256(signature_input,
+                               sizeof(signature_input),
+                               private_rsa_exponent,
+                               rsa_modulus,
+                               signature))
+        goto cleanup;
+
+    /* 3. Route it. The ask must not be broadcast: an intermediate node has
+     *    no way to open it and would only have to forward it. */
+    uint32_t route[RADIO_MAX_ROUTE_ADDRESSES];
+    uint8_t route_length = 0;
+
+    if (!Find_Shortest_Global_Route(global_address,
+                                    target_global_address,
+                                    ftp,
+                                    route,
+                                    &route_length))
+    {
+        printf("[BEWITCH] Could not find a route to %08lX\n",
+               (unsigned long)target_global_address);
+        goto cleanup;
+    }
+
+    if (route_length < 2 || route[0] != global_address ||
+        route[route_length - 1u] != target_global_address)
+    {
+        printf("[BEWITCH] Route to %08lX is malformed\n",
+               (unsigned long)target_global_address);
+        goto cleanup;
+    }
+
+    uint16_t first_hop_local_address = 0;
+    if (!radio_find_neighbor_local_address(ftp, route[1],
+                                           &first_hop_local_address))
+    {
+        printf("[BEWITCH] No radio address for first hop %08lX\n",
+               (unsigned long)route[1]);
+        goto cleanup;
+    }
+
+    /* One buffer holds the sealed block and the signature, exactly like a
+     * signed DH message; the fragmenter cuts it onto the route. */
+    if (!radio_send_dh_signed_message(radio,
+                                      ftp,
+                                      global_address,
+                                      target_global_address,
+                                      route,
+                                      route_length,
+                                      first_hop_local_address,
+                                      RADIO_CMD_REQUEST_VIRTUAL_PORT_ACCESS,
+                                      sequence,
+                                      cipher_block,
+                                      sizeof(cipher_block),
+                                      signature))
+    {
+        printf("[BEWITCH] Sealed request transmission failed (sequence %u)\n",
+               (unsigned int)sequence);
+        goto cleanup;
+    }
+
+    /* The verdict will be keyed by this peer and this sequence number. */
+    vp_access_pending_peer = target_global_address;
+    vp_access_pending_sequence = sequence;
+    vp_access_pending_active = true;
+    vp_access_result_valid = false;
+    vp_access_result_peer = 0;
+    vp_access_result_status = 0;
+    vp_access_result_lock_seconds = 0;
+
+    success = true;
+
+cleanup:
+    mpz_clear(target_public_exponent);
+    mpz_clear(target_modulus);
+    mpz_clear(plain_value);
+    mpz_clear(cipher_value);
+    return success;
+}
+
+/* Parked verdict pickup, for main(): one verdict per call. */
+bool radio_bewitch_result_pending(uint32_t *peer,
+                                  uint8_t *status,
+                                  uint16_t *lock_seconds)
+{
+    if (!vp_access_result_valid)
+        return false;
+
+    if (peer != NULL)
+        *peer = vp_access_result_peer;
+    if (status != NULL)
+        *status = vp_access_result_status;
+    if (lock_seconds != NULL)
+        *lock_seconds = vp_access_result_lock_seconds;
+
+    vp_access_result_valid = false;
+    return true;
+}
+
+/* ==========================================================================
+ * TARGET SIDE + REQUESTER SIDE of the request handler.
+ *
+ * The dispatcher only calls this when the route ENDS at this node (or we
+ * are the requester waiting); fragments that merely pass through are
+ * forwarded before dispatching. Two jobs share the function and the packet
+ * type, told apart by who is pending and by the payload size:
+ *   - 512 bytes: a sealed ask, we are the target;
+ *   - 260 bytes: our own verdict coming home, we are the requester.
+ * ==========================================================================*/
+
+/* We are the requester: reassemble and verify the verdict of the ask we
+ * sent. Returns true when the verdict has been verified and parked. */
+static bool radio_vp_access_handle_own_verdict(
+    uint32_t global_address,
+    e32_t *radio,
+    ftp_client_t *ftp,
+    const radio_packet_t *request)
+{
+    uint16_t total_length = radio_read_u16_be_value(request->data);
+    uint16_t offset = radio_read_u16_be_value(&request->data[2]);
+    size_t fragment_length = request->length -
+                             RADIO_DH_RSA_FRAGMENT_HEADER_SIZE;
+
+    if (total_length != RADIO_BEWITCH_RESULT_TOTAL_SIZE ||
+        fragment_length > radio_dh_fragment_data_capacity(request->path_length) ||
+        offset > total_length ||
+        fragment_length > total_length - offset)
+        return false;
+
+    /* A lost ACK makes the sender repeat its last fragment: re-ACK the
+     * exact duplicate without processing it twice. */
+    if (vp_result_last_fragment_valid &&
+        vp_result_reassembly_source == request->source &&
+        vp_result_reassembly_sequence == request->sequence &&
+        offset == vp_result_last_fragment_offset &&
+        fragment_length == vp_result_last_fragment_length &&
+        memcmp(&vp_result_reassembly[offset],
+               &request->data[RADIO_DH_RSA_FRAGMENT_HEADER_SIZE],
+               fragment_length) == 0)
+    {
+        return radio_send_fragment_ack(global_address,
+                                       radio,
+                                       ftp,
+                                       request,
+                                       offset);
+    }
+
+    /* A verdict is only meaningful for the ask WE sent. */
+    if (!vp_access_pending_active ||
+        request->source != vp_access_pending_peer ||
+        request->sequence != vp_access_pending_sequence)
+        return false;
+
+    if (!vp_result_reassembly_active ||
+        vp_result_reassembly_source != request->source ||
+        vp_result_reassembly_sequence != request->sequence)
+    {
+        if (offset != 0)
+            return false;
+
+        vp_result_reassembly_source = request->source;
+        vp_result_reassembly_sequence = request->sequence;
+        vp_result_reassembly_length = 0;
+        vp_result_last_fragment_valid = false;
+        vp_result_reassembly_active = true;
+    }
+
+    if (offset != vp_result_reassembly_length)
+        return false;
+
+    memcpy(&vp_result_reassembly[offset],
+           &request->data[RADIO_DH_RSA_FRAGMENT_HEADER_SIZE],
+           fragment_length);
+    vp_result_last_fragment_offset = offset;
+    vp_result_last_fragment_length = (uint16_t)fragment_length;
+    vp_result_last_fragment_valid = true;
+    vp_result_reassembly_length += fragment_length;
+
+    if (!radio_send_fragment_ack(global_address,
+                                 radio,
+                                 ftp,
+                                 request,
+                                 offset))
+        printf("[BEWITCH] Could not acknowledge verdict fragment at offset %u\n",
+               (unsigned int)offset);
+
+    if (vp_result_reassembly_length < total_length)
+        return false;
+
+    vp_result_reassembly_active = false;
+
+    /* Verify the target's signature with THEIR public key from the ledger:
+     * without this, any node could invent a "granted" verdict. */
+    const uint8_t *message = vp_result_reassembly;
+    const uint8_t *signature =
+        &vp_result_reassembly[RADIO_BEWITCH_RESULT_SIZE];
+
+    static uint8_t signature_input[RADIO_DH_SIGNATURE_CONTEXT_SIZE +
+                                   RADIO_BEWITCH_RESULT_SIZE];
+    radio_build_dh_signature_input(RADIO_CMD_REQUEST_VIRTUAL_PORT_ACCESS,
+                                   request->source,
+                                   global_address,
+                                   request->sequence,
+                                   message,
+                                   sizeof(message),
+                                   signature_input);
+
+    mpz_t target_public_exponent;
+    mpz_t target_modulus;
+    mpz_init(target_public_exponent);
+    mpz_init(target_modulus);
+
+    bool valid = radio_load_rsa_public_key(ftp,
+                                           request->source,
+                                           target_public_exponent,
+                                           target_modulus) &&
+                 radio_rsa_verify_sha256(signature_input,
+                                         sizeof(signature_input),
+                                         signature,
+                                         target_public_exponent,
+                                         target_modulus);
+
+    mpz_clear(target_public_exponent);
+    mpz_clear(target_modulus);
+
+    if (!valid)
+    {
+        printf("[BEWITCH] The verdict from %08lX failed its signature check "
+               "and was dropped\n",
+               (unsigned long)request->source);
+        return false;
+    }
+
+    vp_access_pending_active = false;
+    vp_access_result_valid = true;
+    vp_access_result_peer = request->source;
+    vp_access_result_status = message[0];
+    vp_access_result_lock_seconds =
+        radio_read_u16_be_value(&message[1]);
+
+    printf("[BEWITCH] Verdict 0x%02X from %08lX (lockout %u s)\n",
+           (unsigned int)message[0],
+           (unsigned long)request->source,
+           (unsigned int)vp_access_result_lock_seconds);
+
+    return true;
+}
+
+/* We are the target: reassemble the sealed ask, consult trusted_nodes.txt,
+ * check the password, and answer. Returns true once the ask has been fully
+ * processed and answered. */
+static bool radio_vp_access_handle_incoming_request(
+    uint32_t global_address,
+    e32_t *radio,
+    ftp_client_t *ftp,
+    const radio_packet_t *request,
+    mpz_t private_rsa_exponent,
+    mpz_t rsa_modulus)
+{
+    uint16_t total_length = radio_read_u16_be_value(request->data);
+    uint16_t offset = radio_read_u16_be_value(&request->data[2]);
+    size_t fragment_length = request->length -
+                             RADIO_DH_RSA_FRAGMENT_HEADER_SIZE;
+
+    if (total_length != RADIO_BEWITCH_REQUEST_TOTAL_SIZE ||
+        fragment_length > radio_dh_fragment_data_capacity(request->path_length) ||
+        offset > total_length ||
+        fragment_length > total_length - offset)
+        return false;
+
+    /* The ask this node already answered may still be retried after a lost
+     * ACK: re-ACK the exact duplicate, never process it twice. */
+    if (vp_request_last_fragment_valid &&
+        vp_request_reassembly_source == request->source &&
+        vp_request_reassembly_sequence == request->sequence &&
+        offset == vp_request_last_fragment_offset &&
+        fragment_length == vp_request_last_fragment_length &&
+        memcmp(&vp_request_reassembly[offset],
+               &request->data[RADIO_DH_RSA_FRAGMENT_HEADER_SIZE],
+               fragment_length) == 0)
+    {
+        return radio_send_fragment_ack(global_address,
+                                       radio,
+                                       ftp,
+                                       request,
+                                       offset);
+    }
+
+    if (vp_request_completed_valid &&
+        vp_request_completed_source == request->source &&
+        vp_request_completed_sequence == request->sequence)
+        return false;
+
+    if (!vp_request_reassembly_active ||
+        vp_request_reassembly_source != request->source ||
+        vp_request_reassembly_sequence != request->sequence)
+    {
+        if (offset != 0)
+            return false;
+
+        vp_request_reassembly_source = request->source;
+        vp_request_reassembly_sequence = request->sequence;
+        vp_request_reassembly_length = 0;
+        vp_request_last_fragment_valid = false;
+        vp_request_reassembly_active = true;
+    }
+
+    if (offset != vp_request_reassembly_length)
+        return false;
+
+    memcpy(&vp_request_reassembly[offset],
+           &request->data[RADIO_DH_RSA_FRAGMENT_HEADER_SIZE],
+           fragment_length);
+    vp_request_last_fragment_offset = offset;
+    vp_request_last_fragment_length = (uint16_t)fragment_length;
+    vp_request_last_fragment_valid = true;
+    vp_request_reassembly_length += fragment_length;
+
+    if (!radio_send_fragment_ack(global_address,
+                                 radio,
+                                 ftp,
+                                 request,
+                                 offset))
+        printf("[BEWITCH] Could not acknowledge request fragment at offset %u\n",
+               (unsigned int)offset);
+
+    if (vp_request_reassembly_length < total_length)
+        return false;
+
+    vp_request_reassembly_active = false;
+
+    /* --- the ask is whole: prove, open, judge, answer ------------------ */
+
+    const uint8_t *cipher_block = vp_request_reassembly;
+    const uint8_t *signature =
+        &vp_request_reassembly[RADIO_BEWITCH_ACCESS_BLOCK_SIZE];
+
+    /* The verdict goes back along the exact route the ask came by, reversed. */
+    uint32_t reply_route[RADIO_MAX_ROUTE_ADDRESSES];
+    for (uint8_t i = 0; i < request->path_length; ++i)
+        reply_route[i] = request->path[request->path_length - i - 1u];
+
+    uint16_t first_hop_local_address = 0;
+    bool route_available =
+        request->path_length >= 2 &&
+        radio_find_neighbor_local_address(ftp,
+                                          reply_route[1],
+                                          &first_hop_local_address);
+
+    /* 1. Prove who sent it: the signature over the sealed block, verified
+     *    with the requester's public key from the ledger. */
+    static uint8_t signature_input[RADIO_DH_SIGNATURE_CONTEXT_SIZE +
+                                   RADIO_BEWITCH_ACCESS_BLOCK_SIZE];
+    radio_build_dh_signature_input(RADIO_CMD_REQUEST_VIRTUAL_PORT_ACCESS,
+                                   request->source,
+                                   global_address,
+                                   request->sequence,
+                                   cipher_block,
+                                   sizeof(cipher_block),
+                                   signature_input);
+
+    mpz_t sender_public_exponent;
+    mpz_t sender_rsa_modulus;
+    mpz_t cipher_value;
+    mpz_t plain_value;
+    mpz_init(sender_public_exponent);
+    mpz_init(sender_rsa_modulus);
+    mpz_init(cipher_value);
+    mpz_init(plain_value);
+
+    bool authenticated = route_available &&
+        radio_load_rsa_public_key(ftp,
+                                  request->source,
+                                  sender_public_exponent,
+                                  sender_rsa_modulus) &&
+        radio_rsa_verify_sha256(signature_input,
+                                sizeof(signature_input),
+                                signature,
+                                sender_public_exponent,
+                                sender_rsa_modulus);
+
+    if (!authenticated)
+    {
+        /* An ask we cannot attribute is never opened and never answered:
+         * there is no trusted row to judge it against anyway. */
+        printf("[BEWITCH] Request from %08lX failed authentication, dropped\n",
+               (unsigned long)request->source);
+        goto cleanup;
+    }
+
+    /* 2. Open the sealed block with OUR private exponent. Only this node
+     *    holds that key, so only this node can read the password. */
+    radio_import_mpz_fixed(cipher_value,
+                           cipher_block,
+                           sizeof(cipher_block));
+    RSA_decrypt(plain_value,
+                private_rsa_exponent,
+                rsa_modulus,
+                cipher_value);
+
+    uint8_t plain_block[RADIO_BEWITCH_ACCESS_PLAIN_SIZE];
+    if (!radio_export_mpz_fixed(plain_value,
+                                plain_block,
+                                sizeof(plain_block)))
+        goto cleanup;
+
+    if (memcmp(plain_block,
+               RADIO_BEWITCH_ACCESS_MAGIC,
+               sizeof(RADIO_BEWITCH_ACCESS_MAGIC) - 1u) != 0)
+    {
+        printf("[BEWITCH] The sealed block from %08lX does not open to a "
+               "bewitch request\n",
+               (unsigned long)request->source);
+        goto cleanup;
+    }
+
+    char password[RADIO_BEWITCH_PASSWORD_MAX + 1];
+    memcpy(password,
+           &plain_block[sizeof(RADIO_BEWITCH_ACCESS_MAGIC) - 1u],
+           RADIO_BEWITCH_PASSWORD_MAX);
+    password[RADIO_BEWITCH_PASSWORD_MAX] = '\0';
+
+    /* 3. Judge it. Not on the list -> rejected immediately, nothing else
+     *    is done for this requester. */
+    char trusted_password[RADIO_TRUSTED_PASSWORD_MAX];
+
+    if (!radio_trusted_password_for(ftp,
+                                    request->source,
+                                    trusted_password,
+                                    sizeof(trusted_password)))
+    {
+        printf("[BEWITCH] %08lX is not in %s, rejecting immediately\n",
+               (unsigned long)request->source,
+               RADIO_TRUSTED_NODES_FILE);
+
+        if (!route_available ||
+            !radio_send_bewitch_verdict(radio,
+                                        ftp,
+                                        global_address,
+                                        request->source,
+                                        reply_route,
+                                        request->path_length,
+                                        first_hop_local_address,
+                                        request->sequence,
+                                        RADIO_BEWITCH_ACCESS_DENIED_NOT_TRUSTED,
+                                        0,
+                                        private_rsa_exponent,
+                                        rsa_modulus))
+            printf("[BEWITCH] The rejection of %08lX could not be sent\n",
+                   (unsigned long)request->source);
+
+        goto cleanup;
+    }
+
+    /* Locked out after three wrong passwords: no second chance until the
+     * 20 minutes have run. */
+    radio_vp_auth_tracker_t *tracker = radio_vp_tracker_for(request->source);
+
+    if (tracker->locked && !time_reached(tracker->locked_until))
+    {
+        uint16_t seconds_remaining =
+            radio_vp_lockout_seconds_remaining(tracker->locked_until);
+
+        printf("[BEWITCH] %08lX is locked out for %u more seconds\n",
+               (unsigned long)request->source,
+               (unsigned int)seconds_remaining);
+
+        if (!radio_send_bewitch_verdict(radio,
+                                        ftp,
+                                        global_address,
+                                        request->source,
+                                        reply_route,
+                                        request->path_length,
+                                        first_hop_local_address,
+                                        request->sequence,
+                                        RADIO_BEWITCH_ACCESS_DENIED_LOCKED,
+                                        seconds_remaining,
+                                        private_rsa_exponent,
+                                        rsa_modulus))
+            printf("[BEWITCH] The lockout notice to %08lX could not be sent\n",
+                   (unsigned long)request->source);
+
+        goto cleanup;
+    }
+
+    /* 4. The password itself. */
+    bool password_matches =
+        strcmp(password, trusted_password) == 0;
+
+    if (!password_matches)
+    {
+        if (tracker->failures < RADIO_BEWITCH_MAX_PASSWORD_FAILURES - 1u)
+        {
+            ++tracker->failures;
+
+            if (!radio_send_bewitch_verdict(radio,
+                                            ftp,
+                                            global_address,
+                                            request->source,
+                                            reply_route,
+                                            request->path_length,
+                                            first_hop_local_address,
+                                            request->sequence,
+                                            RADIO_BEWITCH_ACCESS_DENIED_PASSWORD,
+                                            0,
+                                            private_rsa_exponent,
+                                            rsa_modulus))
+                printf("[BEWITCH] The password denial to %08lX could not "
+                       "be sent\n",
+                       (unsigned long)request->source);
+        }
+        else
+        {
+            /* The third wrong password: deny AND start the 20-minute timer. */
+            tracker->locked = true;
+            tracker->locked_until = make_timeout_time_ms(RADIO_BEWITCH_LOCKOUT_MS);
+
+            if (!radio_send_bewitch_verdict(radio,
+                                            ftp,
+                                            global_address,
+                                            request->source,
+                                            reply_route,
+                                            request->path_length,
+                                            first_hop_local_address,
+                                            request->sequence,
+                                            RADIO_BEWITCH_ACCESS_DENIED_LOCKED,
+                                            radio_vp_lockout_seconds_remaining(
+                                                tracker->locked_until),
+                                            private_rsa_exponent,
+                                            rsa_modulus))
+                printf("[BEWITCH] The lockout verdict to %08lX could not be "
+                       "sent\n",
+                       (unsigned long)request->source);
+        }
+
+        goto cleanup;
+    }
+
+    /* 5. Granted: the requester may now run the DH exchange and send
+     *    commands. Reset its failure counter and record the grant. */
+    tracker->failures = 0;
+    tracker->locked = false;
+    radio_vp_grant_record(request->source);
+
+    if (!radio_send_bewitch_verdict(radio,
+                                    ftp,
+                                    global_address,
+                                    request->source,
+                                    reply_route,
+                                    request->path_length,
+                                    first_hop_local_address,
+                                    request->sequence,
+                                    RADIO_BEWITCH_ACCESS_GRANTED,
+                                    0,
+                                    private_rsa_exponent,
+                                    rsa_modulus))
+    {
+        printf("[BEWITCH] The grant to %08lX could not be delivered\n",
+               (unsigned long)request->source);
+        goto cleanup;
+    }
+
+    printf("[BEWITCH] Virtual-port access granted to %08lX\n",
+           (unsigned long)request->source);
+
+    vp_request_completed_source = request->source;
+    vp_request_completed_sequence = request->sequence;
+    vp_request_completed_valid = true;
+
+cleanup:
+    mpz_clear(sender_public_exponent);
+    mpz_clear(sender_rsa_modulus);
+    mpz_clear(cipher_value);
+    mpz_clear(plain_value);
+    return true;
+}
+
+bool Respond_To_Virtual_Port_Access(uint32_t global_address,
+                                    e32_t *radio,
+                                    ftp_client_t *ftp,
+                                    const radio_packet_t *request,
+                                    mpz_t private_rsa_exponent,
+                                    mpz_t rsa_modulus)
+{
+    if (radio == NULL || ftp == NULL || request == NULL ||
+        request->command != RADIO_CMD_REQUEST_VIRTUAL_PORT_ACCESS ||
+        request->source == 0 ||
+        request->source == global_address ||
+        (request->flags & RADIO_FLAG_FRAGMENT) == 0 ||
+        request->length <= RADIO_DH_RSA_FRAGMENT_HEADER_SIZE)
+        return false;
+
+    /* --- we are only a courier: pass the fragment on, unopened ----------
+     * Neither the sealed ask nor the verdict may be read or altered by an
+     * intermediate node, so the fragment travels byte for byte with its
+     * source, destination, sequence and route intact. */
+    if (request->destination != global_address)
+    {
+        uint8_t hop = RADIO_MAX_ROUTE_ADDRESSES;
+
+        for (uint8_t i = 0; i + 1u < request->path_length; ++i)
+        {
+            if (request->path[i] == global_address)
+            {
+                hop = (uint8_t)(i + 1u);
+                break;
+            }
+        }
+
+        /* The route does not go through us: this packet took a different
+         * way and must not be put back onto one of its own. */
+        if (hop == RADIO_MAX_ROUTE_ADDRESSES)
+            return false;
+
+        uint16_t next_hop_local_address = 0;
+        if (!radio_find_neighbor_local_address(ftp,
+                                               request->path[hop],
+                                               &next_hop_local_address))
+            return false;
+
+        radio_packet_t forwarded = *request;
+        return radio_send_packet(radio, &forwarded, next_hop_local_address, 0);
+    }
+
+    /* --- the route ends here: are we waiting for a verdict, or being asked? */
+    if (vp_access_pending_active &&
+        request->source == vp_access_pending_peer &&
+        request->sequence == vp_access_pending_sequence)
+        return radio_vp_access_handle_own_verdict(global_address,
+                                                  radio,
+                                                  ftp,
+                                                  request);
+
+    return radio_vp_access_handle_incoming_request(global_address,
+                                                   radio,
+                                                   ftp,
+                                                   request,
+                                                   private_rsa_exponent,
+                                                   rsa_modulus);
+}
+
+/* ==========================================================================
+ * THE COMMAND CHANNEL: SEND_VP_DATA
+ *
+ * Everything here mirrors the private letters exactly - same encryption
+ * idiom, same fragmenting, same acknowledgement - because that is the point:
+ * the DH secret behind a bewitched command is the same kind of secret as
+ * behind a letter, lives in the same 7-minute cache, and is re-exchanged
+ * the same way once it expires.
+ * ==========================================================================*/
+
+/* --- sender --------------------------------------------------------------- */
+bool Send_Virtual_Port_Data(uint32_t global_address,
+                            uint32_t target_global_address,
+                            const char *command,
+                            mpz_t shared_secret,
+                            e32_t *radio,
+                            ftp_client_t *ftp)
+{
+    if (radio == NULL || ftp == NULL || command == NULL ||
+        global_address == 0 || global_address == RADIO_BROADCAST_ADDRESS ||
+        target_global_address == 0 ||
+        target_global_address == global_address ||
+        target_global_address == RADIO_BROADCAST_ADDRESS)
+    {
+        printf("[VP TX] Invalid sender, target, radio, FTP or command\n");
+        return false;
+    }
+
+    if (mpz_sgn(shared_secret) <= 0)
+    {
+        printf("[VP TX] No shared secret for %08lX\n",
+               (unsigned long)target_global_address);
+        return false;
+    }
+
+    size_t command_length = strlen(command);
+
+    if (command_length == 0 || command_length > RADIO_BEWITCH_COMMAND_MAX)
+    {
+        printf("[VP TX] Command length %u is outside the supported range "
+               "1..%u\n",
+               (unsigned int)command_length,
+               (unsigned int)RADIO_BEWITCH_COMMAND_MAX);
+        return false;
+    }
+
+    /* The AEAD key is SHA-256 of the DH secret, as for private letters. */
+    uint8_t secret_bytes[RADIO_DH_FIELD_SIZE];
+    uint8_t key[32];
+    if (!radio_export_mpz_fixed(shared_secret, secret_bytes, sizeof(secret_bytes)))
+    {
+        printf("[VP TX] Could not encode the DH shared secret\n");
+        return false;
+    }
+
+    sha256_hash(secret_bytes, sizeof(secret_bytes), key);
+
+    uint8_t nonce[RADIO_PRIVATE_NONCE_SIZE];
+    for (size_t i = 0; i < RADIO_PRIVATE_NONCE_SIZE; i += 4u)
+    {
+        uint32_t value = get_rand_32();
+        memcpy(&nonce[i], &value, sizeof(value));
+    }
+
+    uint8_t *ciphertext = &vp_message_payload[RADIO_PRIVATE_NONCE_SIZE];
+    uint8_t *tag = &vp_message_payload[RADIO_PRIVATE_NONCE_SIZE + command_length];
+
+    if (chacha20poly1305_encrypt(key,
+                                 nonce,
+                                 (const uint8_t *)command,
+                                 command_length,
+                                 ciphertext,
+                                 tag) != 0)
+    {
+        printf("[VP TX] ChaCha20-Poly1305 encryption failed\n");
+        return false;
+    }
+
+    memcpy(vp_message_payload, nonce, RADIO_PRIVATE_NONCE_SIZE);
+
+    size_t payload_length = RADIO_PRIVATE_OVERHEAD + command_length;
+
+    /* The command is routed to the addressee only; an intermediate node has
+     * no way to open it and only forwards it. */
+    uint32_t route[RADIO_MAX_ROUTE_ADDRESSES];
+    uint8_t route_length = 0;
+    if (!Find_Shortest_Global_Route(global_address,
+                                    target_global_address,
+                                    ftp,
+                                    route,
+                                    &route_length))
+    {
+        printf("[VP TX] Could not find a route to %08lX\n",
+               (unsigned long)target_global_address);
+        return false;
+    }
+
+    if (route_length < 2 || route[0] != global_address ||
+        route[route_length - 1u] != target_global_address)
+    {
+        printf("[VP TX] Route to %08lX is malformed (length %u)\n",
+               (unsigned long)target_global_address,
+               (unsigned int)route_length);
+        return false;
+    }
+
+    uint16_t first_hop_local_address = 0;
+    if (!radio_find_neighbor_local_address(ftp, route[1], &first_hop_local_address))
+    {
+        printf("[VP TX] No radio address for first hop %08lX\n",
+               (unsigned long)route[1]);
+        return false;
+    }
+
+    uint16_t sequence = ++vp_access_sequence;
+
+    if (!radio_send_fragmented_message(radio,
+                                       global_address,
+                                       target_global_address,
+                                       route,
+                                       route_length,
+                                       first_hop_local_address,
+                                       RADIO_CMD_SEND_VP_DATA,
+                                       sequence,
+                                       RADIO_FLAG_ENCRYPTED,
+                                       vp_message_payload,
+                                       payload_length))
+    {
+        printf("[VP TX] Encrypted command transmission failed (sequence %u)\n",
+               (unsigned int)sequence);
+        return false;
+    }
+
+    /* Wait for the target's completion acknowledgement, exactly like a
+     * private letter: a command nobody confirmed is reported as failed. */
+    absolute_time_t timeout = make_timeout_time_ms(RADIO_MESSAGE_RESPONSE_TIMEOUT_MS);
+
+    while (!time_reached(timeout))
+    {
+        radio_packet_t response;
+
+        if (radio_receive_packet(radio, &response) &&
+            response.command == RADIO_CMD_ACK &&
+            (response.flags & RADIO_FLAG_ACK) &&
+            response.length == 0u &&
+            response.sequence == sequence &&
+            response.source == target_global_address &&
+            response.destination == global_address)
+        {
+            printf("[VP TX] Command acknowledged by %08lX (sequence %u)\n",
+                   (unsigned long)target_global_address,
+                   (unsigned int)sequence);
+            return true;
+        }
+
+        sleep_ms(1);
+    }
+
+    printf("[VP TX] No acknowledgement from %08lX within %u ms (sequence %u)\n",
+           (unsigned long)target_global_address,
+           (unsigned int)RADIO_MESSAGE_RESPONSE_TIMEOUT_MS,
+           (unsigned int)sequence);
+    return false;
+}
+
+/* The completion ACK of a bewitch command travels on the reversed route the
+ * fragments arrived by, using the same remembered next hop as the fragment
+ * ACKs of this command family. */
+static bool radio_send_vp_completion_ack(uint32_t global_address,
+                                         e32_t *radio,
+                                         ftp_client_t *ftp,
+                                         const radio_packet_t *fragment)
+{
+    if (global_address == 0 || radio == NULL || ftp == NULL ||
+        fragment == NULL ||
+        fragment->command != RADIO_CMD_SEND_VP_DATA ||
+        fragment->path_length < 2u ||
+        fragment->path_length > RADIO_MAX_ROUTE_ADDRESSES)
+        return false;
+
+    uint32_t reverse_path[RADIO_MAX_ROUTE_ADDRESSES];
+    for (uint8_t i = 0; i < fragment->path_length; ++i)
+        reverse_path[i] = fragment->path[fragment->path_length - i - 1u];
+
+    if (!vp_access_ack_next_hop_valid ||
+        vp_access_ack_previous_hop != reverse_path[1])
+    {
+        if (!radio_find_neighbor_local_address(ftp,
+                                               reverse_path[1],
+                                               &vp_access_ack_next_hop_local_address))
+        {
+            printf("[VP] No radio address for completion ACK next hop %08lX\n",
+                   (unsigned long)reverse_path[1]);
+            return false;
+        }
+        vp_access_ack_previous_hop = reverse_path[1];
+        vp_access_ack_next_hop_valid = true;
+    }
+
+    radio_packet_t acknowledgement;
+    return radio_packet_create(&acknowledgement,
+                               global_address,
+                               fragment->source,
+                               RADIO_CMD_ACK,
+                               RADIO_FLAG_ACK,
+                               fragment->sequence) &&
+           radio_packet_set_path(&acknowledgement,
+                                 reverse_path,
+                                 fragment->path_length) &&
+           radio_send_packet(radio,
+                             &acknowledgement,
+                             vp_access_ack_next_hop_local_address == 0
+                                 ? 0xFFFFu
+                                 : vp_access_ack_next_hop_local_address,
+                             0);
+}
+
+/* --- receiver ------------------------------------------------------------- */
+bool Respond_To_Virtual_Port_Data(uint32_t global_address,
+                                  e32_t *radio,
+                                  ftp_client_t *ftp,
+                                  const radio_packet_t *request,
+                                  mpz_t shared_secret,
+                                  char *command_out,
+                                  size_t command_out_size)
+{
+    if (radio == NULL || ftp == NULL || request == NULL ||
+        command_out == NULL || command_out_size == 0 ||
+        request->command != RADIO_CMD_SEND_VP_DATA ||
+        request->source == 0 ||
+        request->source == global_address ||
+        (request->flags & RADIO_FLAG_FRAGMENT) == 0)
+        return false;
+
+    command_out[0] = '\0';
+
+    /* --- we are only a courier: pass the fragment on, unopened ---------- */
+    if (request->destination != global_address)
+    {
+        uint8_t hop = RADIO_MAX_ROUTE_ADDRESSES;
+
+        for (uint8_t i = 0; i + 1u < request->path_length; ++i)
+        {
+            if (request->path[i] == global_address)
+            {
+                hop = (uint8_t)(i + 1u);
+                break;
+            }
+        }
+
+        if (hop == RADIO_MAX_ROUTE_ADDRESSES)
+            return false;
+
+        uint16_t next_hop_local_address = 0;
+        if (!radio_find_neighbor_local_address(ftp,
+                                               request->path[hop],
+                                               &next_hop_local_address))
+            return false;
+
+        radio_packet_t forwarded = *request;
+        return radio_send_packet(radio, &forwarded, next_hop_local_address, 0);
+    }
+
+    uint32_t total_length = 0;
+    uint32_t offset = 0;
+    const uint8_t *piece = NULL;
+    uint32_t piece_length = 0;
+
+    if (!radio_read_message_fragment(request, &total_length, &offset, &piece, &piece_length))
+        return false;
+
+    if (piece_length > radio_message_fragment_data_capacity(request->path_length))
+        return false;
+
+    /* An exact retry of the last accepted fragment: re-ACK it, and if the
+     * command was already delivered, prove delivery once more. */
+    if (vp_data_last_fragment_valid &&
+        vp_data_reassembly_source == request->source &&
+        vp_data_reassembly_sequence == request->sequence &&
+        offset == vp_data_last_fragment_offset &&
+        piece_length == vp_data_last_fragment_length &&
+        total_length == vp_data_reassembly_total_length &&
+        memcmp(&vp_data_reassembly[offset], piece, piece_length) == 0)
+    {
+        bool acked = radio_send_fragment_ack(global_address,
+                                             radio,
+                                             ftp,
+                                             request,
+                                             (uint16_t)offset);
+        if (vp_data_reassembly_complete)
+            (void)radio_send_vp_completion_ack(global_address,
+                                               radio,
+                                               ftp,
+                                               request);
+        return acked;
+    }
+
+    /* A new command only starts at offset 0; a command whose start was
+     * missed is dropped whole, never half-delivered. */
+    if (!vp_data_reassembly_active ||
+        vp_data_reassembly_source != request->source ||
+        vp_data_reassembly_sequence != request->sequence)
+    {
+        if (offset != 0)
+            return false;
+
+        vp_data_reassembly_source = request->source;
+        vp_data_reassembly_sequence = request->sequence;
+        vp_data_reassembly_length = 0;
+        vp_data_reassembly_total_length = total_length;
+        vp_data_last_fragment_valid = false;
+        vp_data_reassembly_complete = false;
+        vp_data_reassembly_active = true;
+    }
+
+    if (total_length != vp_data_reassembly_total_length)
+        return false;
+
+    /* Pieces must arrive in order; a gap would silently corrupt the command. */
+    if (offset != vp_data_reassembly_length)
+        return false;
+
+    if (vp_data_reassembly_length + piece_length > RADIO_MESSAGE_MAX)
+    {
+        vp_data_reassembly_active = false;
+        return false;
+    }
+
+    memcpy(&vp_data_reassembly[vp_data_reassembly_length],
+           piece,
+           piece_length);
+    vp_data_last_fragment_offset = (uint16_t)offset;
+    vp_data_last_fragment_length = (uint16_t)piece_length;
+    vp_data_last_fragment_valid = true;
+    vp_data_reassembly_length += piece_length;
+
+    if (!radio_send_fragment_ack(global_address,
+                                 radio,
+                                 ftp,
+                                 request,
+                                 (uint16_t)offset))
+        printf("[VP] Could not acknowledge command fragment at offset %lu\n",
+               (unsigned long)offset);
+
+    if (vp_data_reassembly_length < total_length)
+        return true;
+
+    vp_data_reassembly_active = false;
+
+    /* --- the command is whole: is the sender allowed, and can we open it? */
+    if (vp_data_reassembly_length < RADIO_PRIVATE_OVERHEAD ||
+        (request->flags & RADIO_FLAG_ENCRYPTED) == 0)
+        return false;
+
+    /* The grant is the authority: without it the command channel is closed
+     * to this peer, even if the packet would technically decrypt. */
+    if (!radio_bewitch_grant_is_active(request->source))
+    {
+        printf("[VP] Command from ungranted peer %08lX dropped\n",
+               (unsigned long)request->source);
+        return false;
+    }
+
+    if (mpz_sgn(shared_secret) <= 0)
+        return false;
+
+    uint8_t key[32];
+    uint8_t secret_bytes[RADIO_DH_FIELD_SIZE];
+    if (!radio_export_mpz_fixed(shared_secret, secret_bytes, sizeof(secret_bytes)))
+        return false;
+
+    sha256_hash(secret_bytes, sizeof(secret_bytes), key);
+
+    const uint8_t *nonce = vp_data_reassembly;
+    const uint8_t *ciphertext = &vp_data_reassembly[RADIO_PRIVATE_NONCE_SIZE];
+    size_t ciphertext_length =
+        vp_data_reassembly_length - RADIO_PRIVATE_OVERHEAD;
+    const uint8_t *tag =
+        &vp_data_reassembly[RADIO_PRIVATE_NONCE_SIZE + ciphertext_length];
+
+    static uint8_t opened[RADIO_MESSAGE_MAX];
+
+    /* A wrong key or a tampered byte ends here: the tag will not match. */
+    if (chacha20poly1305_decrypt(key,
+                                 nonce,
+                                 ciphertext,
+                                 ciphertext_length,
+                                 tag,
+                                 opened) != 0)
+    {
+        printf("[VP] Command from %08lX failed authentication\n",
+               (unsigned long)request->source);
+        return false;
+    }
+
+    opened[ciphertext_length] = '\0';
+
+    if (ciphertext_length + 1u > command_out_size)
+        return false;
+
+    memcpy(command_out, opened, ciphertext_length + 1u);
+
+    vp_data_reassembly_complete = true;
+    return radio_send_vp_completion_ack(global_address,
+                                        radio,
+                                        ftp,
+                                        request);
 }

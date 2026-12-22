@@ -22,6 +22,7 @@ SERVED = [
     "Discussion_Hall/current_discussion.txt",
     "Post_Office/Post_Office.html",
     "Post_Office/private_mesagges.txt",
+    "Bewitch/Bewitch.html",
     "Kings_Court/Kings_Court.html",
 ]
 

@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdarg.h>
 
 #include "pico/stdlib.h"
 #include "pico/flash.h"
@@ -22,6 +23,7 @@
 #include "Website/site_server.h"
 #include "Website/site_actions.h"
 #include "Website/site_stats.h"
+#include "Website/vp_port_server.h"
 #include "Radio/ebyte_e32.h"
 #include "Radio/radio.h"
 #include "Radio/radio_packet_protocol.h"
@@ -126,6 +128,12 @@ static private_secret_cache_entry_t private_secret_cache[PRIVATE_SECRET_CACHE_SI
 /* A zero bignum to hand to Respond_To_Private_Message when no cached key
  * exists for the sender. The handler rejects a non-positive secret. */
 static mpz_t shared_secret_empty;
+
+/* Where a decrypted bewitch command lands before it is handed to the W5500
+ * command port. File scope, not stack: Core 1 runs on a small stack and the
+ * buffer is as large as a whole private letter. Only dispatch_packet() and
+ * the code it calls touch it, so one buffer is enough. */
+static char bewitch_command_buffer[RADIO_BEWITCH_COMMAND_MAX + 1];
 
 /* The W5500 is shared between the two cores: Core 0 answers HTTP requests
    while Core 1 runs FTP. Every network access must be serialised.
@@ -383,6 +391,14 @@ static bool packet_already_seen(const radio_packet_t *packet)
      * offsets must reach the message reassembler for offset validation/ACK. */
     if ((packet->command == RADIO_CMD_PRIVATE_MESSAGE ||
          packet->command == RADIO_CMD_PUBLIC_MESSAGE) &&
+        (packet->flags & RADIO_FLAG_FRAGMENT) != 0)
+        return false;
+
+    /* The same rule governs the bewitch commands: a sealed access request,
+     * its verdict, and an encrypted command are all multi-fragment exchanges
+     * that share one sequence, so every piece must reach the reassembler. */
+    if ((packet->command == RADIO_CMD_REQUEST_VIRTUAL_PORT_ACCESS ||
+         packet->command == RADIO_CMD_SEND_VP_DATA) &&
         (packet->flags & RADIO_FLAG_FRAGMENT) != 0)
         return false;
 
@@ -895,6 +911,60 @@ static void dispatch_packet(const radio_packet_t *packet)
                                       packet);
             break;
 
+        /* --- bewitch: the ask/verdict and the command channel ----------- */
+        case RADIO_CMD_REQUEST_VIRTUAL_PORT_ACCESS:
+            if (!mesh_leg_is_ours(packet))
+            {
+                /* A sealed ask or a verdict merely passing through: it is
+                 * not ours to open, so it travels on unchanged. */
+                forward_mesh_fragment(packet);
+                break;
+            }
+
+            printf("[Core 1] Virtual Port Access Response\n");
+            Respond_To_Virtual_Port_Access(node_global_address,
+                                           &radio,
+                                           &node_ftp,
+                                           packet,
+                                           rsa_private_exponent,
+                                           rsa_public_modulus);
+            break;
+
+        case RADIO_CMD_SEND_VP_DATA:
+            if (!mesh_leg_is_ours(packet))
+            {
+                forward_mesh_fragment(packet);
+                break;
+            }
+
+            printf("[Core 1] Virtual Port Data Response\n");
+            {
+                mpz_ptr secret = private_secret_cache_get(packet->source);
+
+                /* The handler caps the command at its own buffer size; the
+                 * static buffer keeps it off the (small) Core 1 stack. */
+                if (Respond_To_Virtual_Port_Data(node_global_address,
+                                                 &radio,
+                                                 &node_ftp,
+                                                 packet,
+                                                 secret != NULL
+                                                     ? secret
+                                                     : shared_secret_empty,
+                                                 bewitch_command_buffer,
+                                                 sizeof(bewitch_command_buffer)))
+                {
+                    if (vp_port_server_client_connected())
+                        vp_port_server_send_command(bewitch_command_buffer,
+                                                    strlen(bewitch_command_buffer));
+                    else
+                        printf("[VP] Command from %08lX decrypted, but no "
+                               "listener is connected to port %u\n",
+                               (unsigned long)packet->source,
+                               (unsigned)5000);
+                }
+            }
+            break;
+
         /* --- chunked file replies ---------------------------------- */
         /* The requester reassembles those inside Request_Global_Connections
          * and Request_Global_RSA_Keys, so reaching the receive loop means we
@@ -1389,6 +1459,169 @@ static bool parse_global_address(const char *text, uint32_t *address)
     return true;
 }
 
+/* --- Bewitching: the state behind the buttons ----------------------------
+ * The page queues a request (a target and an access password) or a command
+ * (a granted peer and one line of text); Core 1 carries both out below, in
+ * the same queue-and-service way every other site action uses. The status
+ * string and the peer list are what the page polls to learn what happened;
+ * Core 1 writes them, Core 0 reads them, and a torn read is the accepted
+ * cost - the same trade the ledger snapshots make. */
+
+static char pending_bewitch_target[SITE_ACTION_NAME_MAX];
+static char pending_bewitch_password[RADIO_BEWITCH_PASSWORD_MAX + 1u];
+static volatile bool pending_bewitch_request_active;
+
+static char pending_bewitch_command_target[SITE_ACTION_NAME_MAX];
+static char pending_bewitch_command_text[SITE_ACTION_TEXT_MAX];
+static volatile bool pending_bewitch_command_active;
+
+/* The peers this node has been granted access TO: eight hex digits each,
+ * comma separated in the string the page shows. */
+static uint32_t bewitch_granted_peers[RADIO_NEIGHBOR_COUNT_MAX];
+static uint8_t bewitch_granted_count;
+
+static char bewitch_status_text[160];
+static char bewitch_peers_text[128];
+
+/* An access password must survive the trip through trusted_nodes.txt's
+ * comma-separated rows and the URL that carries it here: printable ASCII
+ * only, and never a space or a comma. */
+static bool bewitch_password_is_sane(const char *password)
+{
+    if (password == NULL)
+        return false;
+
+    size_t length = strlen(password);
+    if (length == 0 || length > RADIO_BEWITCH_PASSWORD_MAX)
+        return false;
+
+    for (size_t i = 0; i < length; ++i)
+    {
+        char character = password[i];
+        if (character < 0x20 || character > 0x7E ||
+            character == ',' || character == ' ')
+            return false;
+    }
+
+    return true;
+}
+
+static void bewitch_set_status(const char *format, ...)
+{
+    va_list arguments;
+    va_start(arguments, format);
+    vsnprintf(bewitch_status_text, sizeof(bewitch_status_text), format, arguments);
+    va_end(arguments);
+    printf("[SITE] %s\n", bewitch_status_text);
+}
+
+static void bewitch_grant_add(uint32_t peer)
+{
+    for (uint8_t i = 0; i < bewitch_granted_count; ++i)
+    {
+        if (bewitch_granted_peers[i] == peer)
+            return;
+    }
+
+    if (bewitch_granted_count < RADIO_NEIGHBOR_COUNT_MAX)
+        bewitch_granted_peers[bewitch_granted_count++] = peer;
+}
+
+bool site_action_bewitch_request(const char *target, const char *password)
+{
+    if (target == NULL || target[0] == '\0' ||
+        !bewitch_password_is_sane(password))
+    {
+        printf("[SITE] Bewitch request rejected: target or password is "
+               "unusable\n");
+        return false;
+    }
+
+    if (pending_bewitch_request_active)
+    {
+        printf("[SITE] Bewitch request rejected: another one is pending\n");
+        return false;
+    }
+
+    size_t length = strlen(target);
+    if (length >= sizeof(pending_bewitch_target))
+        length = sizeof(pending_bewitch_target) - 1u;
+    memcpy(pending_bewitch_target, target, length);
+    pending_bewitch_target[length] = '\0';
+
+    length = strlen(password);
+    memcpy(pending_bewitch_password, password, length);
+    pending_bewitch_password[length] = '\0';
+
+    pending_bewitch_request_active = true;
+    return true;
+}
+
+bool site_action_bewitch_command(const char *target, const char *command)
+{
+    if (target == NULL || target[0] == '\0' ||
+        command == NULL || command[0] == '\0')
+    {
+        printf("[SITE] Bewitch command rejected: target or command is empty\n");
+        return false;
+    }
+
+    /* One line only: the command port delivers commands line by line. */
+    if (strchr(command, '\n') != NULL || strchr(command, '\r') != NULL)
+    {
+        printf("[SITE] Bewitch command rejected: it must be a single line\n");
+        return false;
+    }
+
+    if (pending_bewitch_command_active)
+    {
+        printf("[SITE] Bewitch command rejected: another one is pending\n");
+        return false;
+    }
+
+    size_t length = strlen(target);
+    if (length >= sizeof(pending_bewitch_command_target))
+        length = sizeof(pending_bewitch_command_target) - 1u;
+    memcpy(pending_bewitch_command_target, target, length);
+    pending_bewitch_command_target[length] = '\0';
+
+    length = strlen(command);
+    if (length >= sizeof(pending_bewitch_command_text))
+        length = sizeof(pending_bewitch_command_text) - 1u;
+    memcpy(pending_bewitch_command_text, command, length);
+    pending_bewitch_command_text[length] = '\0';
+
+    pending_bewitch_command_active = true;
+    return true;
+}
+
+const char *site_action_bewitch_status(void)
+{
+    return bewitch_status_text;
+}
+
+const char *site_action_bewitch_peers(void)
+{
+    size_t used = 0;
+    bewitch_peers_text[0] = '\0';
+
+    for (uint8_t i = 0; i < bewitch_granted_count; ++i)
+    {
+        int added = snprintf(bewitch_peers_text + used,
+                             sizeof(bewitch_peers_text) - used,
+                             "%s%08lX",
+                             used > 0u ? "," : "",
+                             (unsigned long)bewitch_granted_peers[i]);
+
+        if (added < 0 || (size_t)added >= sizeof(bewitch_peers_text) - used)
+            break;
+
+        used += (size_t)added;
+    }
+
+    return bewitch_peers_text;
+}
+
 bool site_action_node_test(const char *target_text)
 {
     uint32_t target;
@@ -1779,6 +2012,243 @@ static void run_private_letter(void)
                (unsigned long)target);
 }
 
+/* --- Bewitching: carrying out the queued work ----------------------------
+ *
+ * "Bewitch" (the request): send the sealed access ask, then sit and dispatch
+ * whatever the radio brings until the target's signed verdict arrives - the
+ * same wait-and-dispatch pattern the DH exchange uses. On GRANT the node
+ * immediately runs the ordinary Diffie-Hellman exchange with the target, so
+ * the commands that follow are encrypted under a fresh secret that the
+ * 7-minute cache will re-derive on its own once it expires. On any denial
+ * the reason is written into the status string the page polls.
+ *
+ * "Cast" (a command): exactly the private-letter pipeline - reuse the cached
+ * DH secret if one is still alive, otherwise run a fresh exchange - and then
+ * Send_Virtual_Port_Data, which the target decrypts and delivers to its
+ * command port. */
+static void run_bewitch_request(void)
+{
+    uint32_t target;
+
+    if (!parse_global_address(pending_bewitch_target, &target))
+    {
+        bewitch_set_status("denied: \"%s\" is not a node address",
+                           pending_bewitch_target);
+        return;
+    }
+
+    if (target == node_global_address)
+    {
+        bewitch_set_status("denied: this node cannot bewitch itself");
+        return;
+    }
+
+    printf("[SITE] Sending sealed bewitch request to %08lX\n",
+           (unsigned long)target);
+
+    bool sent = false;
+
+    network_lock_enter();
+    sent = Send_Virtual_Port_Access_Request(node_global_address,
+                                            target,
+                                            pending_bewitch_password,
+                                            rsa_private_exponent,
+                                            rsa_public_modulus,
+                                            &radio,
+                                            &node_ftp);
+    network_lock_exit();
+
+    if (!sent)
+    {
+        bewitch_set_status("failed: the request could not be sent to %08lX",
+                           (unsigned long)target);
+        return;
+    }
+
+    /* Wait for the target's signed verdict, dispatching everything else the
+     * radio brings while we wait - the same discipline as the DH wait. */
+    absolute_time_t timeout = make_timeout_time_ms(SITE_ACTION_TIMEOUT_MS);
+    absolute_time_t progress_due = make_timeout_time_ms(2000u);
+    uint32_t verdict_peer = 0;
+    uint8_t verdict = 0;
+    uint16_t lock_seconds = 0;
+    bool decided = false;
+
+    while (!time_reached(timeout))
+    {
+        radio_packet_t packet;
+
+        if (radio_receive_packet(&radio, &packet) &&
+            packet_is_for_us(&packet) &&
+            !packet_already_seen(&packet))
+            dispatch_packet(&packet);
+
+        if (radio_bewitch_result_pending(&verdict_peer,
+                                         &verdict,
+                                         &lock_seconds))
+        {
+            decided = true;
+            break;
+        }
+
+        if (time_reached(progress_due))
+        {
+            printf("[SITE] Still waiting for the verdict from %08lX\n",
+                   (unsigned long)target);
+            progress_due = make_timeout_time_ms(2000u);
+        }
+
+        sleep_ms(1);
+    }
+
+    if (!decided)
+    {
+        bewitch_set_status("failed: no verdict came back from %08lX",
+                           (unsigned long)target);
+        return;
+    }
+
+    switch (verdict)
+    {
+        case RADIO_BEWITCH_ACCESS_GRANTED:
+            printf("[SITE] %08lX granted access; establishing the secret\n",
+                   (unsigned long)target);
+            bewitch_set_status("granted by %08lX; establishing secret",
+                               (unsigned long)target);
+
+            mpz_set_ui(shared_secret, 0);
+
+            if (!start_dh_exchange_with(target))
+            {
+                bewitch_set_status("granted, but the key exchange with "
+                                   "%08lX could not start",
+                                   (unsigned long)target);
+                return;
+            }
+
+            if (!await_shared_secret_with(target))
+            {
+                bewitch_set_status("granted, but the key exchange with "
+                                   "%08lX did not complete",
+                                   (unsigned long)target);
+                return;
+            }
+
+            if (private_secret_cache_get(target) == NULL)
+            {
+                bewitch_set_status("granted, but the secret for %08lX "
+                                   "expired before it could be used",
+                                   (unsigned long)target);
+                return;
+            }
+
+            bewitch_grant_add(target);
+            bewitch_set_status("connected to %08lX - commands can be cast",
+                               (unsigned long)target);
+            break;
+
+        case RADIO_BEWITCH_ACCESS_DENIED_NOT_TRUSTED:
+            bewitch_set_status("denied: %08lX does not list this node in "
+                               "trusted_nodes.txt",
+                               (unsigned long)target);
+            break;
+
+        case RADIO_BEWITCH_ACCESS_DENIED_PASSWORD:
+            bewitch_set_status("denied: the access password for %08lX "
+                               "did not match", (unsigned long)target);
+            break;
+
+        case RADIO_BEWITCH_ACCESS_DENIED_LOCKED:
+            bewitch_set_status("denied: %08lX has this node locked out for "
+                               "%u more seconds",
+                               (unsigned long)target,
+                               (unsigned int)lock_seconds);
+            break;
+
+        default:
+            bewitch_set_status("failed: unknown verdict 0x%02X from %08lX",
+                               (unsigned int)verdict,
+                               (unsigned long)verdict_peer);
+            break;
+    }
+}
+
+static void run_bewitch_command(void)
+{
+    uint32_t target;
+
+    if (!parse_global_address(pending_bewitch_command_target, &target))
+    {
+        printf("[SITE] Bewitch command target \"%s\" is not an address\n",
+               pending_bewitch_command_target);
+        return;
+    }
+
+    bool granted = false;
+    for (uint8_t i = 0; i < bewitch_granted_count; ++i)
+        granted = granted || bewitch_granted_peers[i] == target;
+
+    if (!granted)
+    {
+        bewitch_set_status("failed: %08lX has not granted access",
+                           (unsigned long)target);
+        return;
+    }
+
+    /* The secret: reuse the cached one while it is alive (7 minutes), or run
+     * a fresh exchange - exactly like a private letter. */
+    mpz_ptr secret = private_secret_cache_get(target);
+    if (secret == NULL)
+    {
+        mpz_set_ui(shared_secret, 0);
+
+        printf("[SITE] Starting DH exchange with %08lX for a command\n",
+               (unsigned long)target);
+        if (!start_dh_exchange_with(target))
+        {
+            bewitch_set_status("failed: no key exchange with %08lX",
+                               (unsigned long)target);
+            return;
+        }
+
+        if (!await_shared_secret_with(target))
+        {
+            bewitch_set_status("failed: the key exchange with %08lX did "
+                               "not complete",
+                               (unsigned long)target);
+            return;
+        }
+
+        secret = private_secret_cache_get(target);
+        if (secret == NULL)
+        {
+            bewitch_set_status("failed: the secret for %08lX expired "
+                               "before the command could be sent",
+                               (unsigned long)target);
+            return;
+        }
+    }
+
+    bool acknowledged = false;
+
+    network_lock_enter();
+    acknowledged = Send_Virtual_Port_Data(node_global_address,
+                                          target,
+                                          pending_bewitch_command_text,
+                                          secret,
+                                          &radio,
+                                          &node_ftp);
+    network_lock_exit();
+
+    if (acknowledged)
+        bewitch_set_status("command delivered to %08lX",
+                           (unsigned long)target);
+    else
+        bewitch_set_status("failed: the command to %08lX was not "
+                           "acknowledged",
+                           (unsigned long)target);
+}
+
 /* A public post needs no secret: the text is plain and every neighbour gets
  * a copy. Send_Public_Message only returns true once all of them answer. */
 static void run_public_message(void)
@@ -2065,6 +2535,18 @@ static void service_pending_site_actions(void)
     {
         run_private_letter();
         pending_private_active = false;
+    }
+
+    if (pending_bewitch_request_active)
+    {
+        run_bewitch_request();
+        pending_bewitch_request_active = false;
+    }
+
+    if (pending_bewitch_command_active)
+    {
+        run_bewitch_command();
+        pending_bewitch_command_active = false;
     }
 
     if (pending_keys_active)
@@ -2458,6 +2940,11 @@ int main(void)
     {
         printf("[CORE 0] Setting Up HTTP server.\n");
         http_server_init();
+
+        /* The bewitch command port: decrypted mesh commands are delivered
+         * here to whatever program connects to this node on port 5000. */
+        printf("[CORE 0] Setting up the virtual-port command server.\n");
+        vp_port_server_init();
     }
 
     /* The global address is built from the RTC, so the clock must run and be
@@ -2575,6 +3062,7 @@ int main(void)
             {
                 http_poll_pending = true;
                 http_server_poll();
+                vp_port_server_poll();
                 http_poll_pending = false;
                 network_lock_exit();
                 http_poll_busy_report_due = make_timeout_time_ms(1000);

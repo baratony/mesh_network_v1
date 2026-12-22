@@ -282,6 +282,7 @@ bool Respond_To_DH_Exchange_Result(uint32_t global_address,
 
 /* --- local-address bookkeeping, receiving side --------------------------- */
 
+#include "pico/stdlib.h"
 /* A neighbour told us its radio address: store/update it in our file. */
 bool Respond_To_Local_Address(uint32_t global_address,
                               e32_t *radio,
@@ -394,6 +395,130 @@ bool Respond_To_Public_Message(uint32_t global_address,
                               e32_t *radio,
                               ftp_client_t *ftp,
                               const radio_packet_t *request);
+
+/* -------------------------------------------------------------------------
+ * BEWITCH: REMOTE VIRTUAL-PORT ACCESS
+ *
+ * A node can "bewitch" another one: ask for permission to run commands on
+ * it from afar. The permission list is trusted_nodes.txt on the FTP server,
+ * one row per line:
+ *
+ *     GLOBALADDRESS,access_password
+ *
+ * The flow, end to end:
+ *
+ *   1. The requester sends RADIO_CMD_REQUEST_VIRTUAL_PORT_ACCESS along the
+ *      shortest route. Its payload is sealed twice: first under the TARGET's
+ *      public key (so only the target can open it - it holds the matching
+ *      private exponent), then signed with the REQUESTER's private key (so
+ *      the target can prove who sent it). Inside is the access password.
+ *
+ *   2. The target checks trusted_nodes.txt FIRST. A requester that is not
+ *      listed is rejected immediately, without any further work. A listed
+ *      requester whose password does not match is denied; three wrong
+ *      passwords in a row lock that requester out for 20 minutes.
+ *
+ *   3. When the password matches, the target records the grant and answers
+ *      with the verdict packet (granted / not trusted / wrong password /
+ *      locked out, plus how long a lockout still has to run). The verdict
+ *      travels under the same command, signed by the target.
+ *
+ *   4. On GRANT the two nodes run the ordinary multi-hop Diffie-Hellman
+ *      exchange (Create_DH_Exchange_Packet and friends), exactly like the
+ *      private letters. The derived secret is the AEAD key for everything
+ *      that follows, and it lives in the same 7-minute cache, so it is
+ *      re-derived after that long automatically.
+ *
+ *   5. With the secret established, commands travel as
+ *      RADIO_CMD_SEND_VP_DATA: ChaCha20-Poly1305 encrypted under the DH
+ *      secret, routed to the target, acknowledged like a private letter.
+ *      The target decrypts it and passes the plain text to the W5500
+ *      command port (see Website/vp_port_server.c, TCP port 5000).
+ * ------------------------------------------------------------------------- */
+
+/* Verdict codes carried inside the answer to a bewitch request. */
+#define RADIO_BEWITCH_ACCESS_GRANTED            0x01u
+#define RADIO_BEWITCH_ACCESS_DENIED_NOT_TRUSTED 0x02u
+#define RADIO_BEWITCH_ACCESS_DENIED_PASSWORD    0x03u
+#define RADIO_BEWITCH_ACCESS_DENIED_LOCKED      0x04u
+
+/* An access password is at most this many characters, and may not contain
+ * spaces, commas or control characters (it is stored CSV-style in
+ * trusted_nodes.txt). */
+#define RADIO_BEWITCH_PASSWORD_MAX 32u
+
+/* One command is capped like a private letter's body: the encrypted payload
+ * (nonce + ciphertext + tag) must fit the mesh's 1024-byte message ceiling. */
+#define RADIO_BEWITCH_COMMAND_MAX 996u
+
+/* The target's password-failure budget and lockout, as specified. */
+#define RADIO_BEWITCH_MAX_PASSWORD_FAILURES 3u
+#define RADIO_BEWITCH_LOCKOUT_MS            (20u * 60u * 1000u)
+
+/* Requester side: seal the password under the target's public key, sign it
+ * with this node's private key, and fragment it onto the route. The verdict
+ * arrives later through Respond_To_Virtual_Port_Access and is parked here
+ * for the caller to pick up with radio_bewitch_result_pending(). */
+bool Send_Virtual_Port_Access_Request(uint32_t global_address,
+                                      uint32_t target_global_address,
+                                      const char *password,
+                                      mpz_t private_rsa_exponent,
+                                      mpz_t rsa_modulus,
+                                      e32_t *radio,
+                                      ftp_client_t *ftp);
+
+/* The one handler for both directions of the bewitch request. It is called
+ * when a packet of RADIO_CMD_REQUEST_VIRTUAL_PORT_ACCESS is addressed to
+ * this node and the route ends here:
+ *   - if we are the TARGET, it consults trusted_nodes.txt, checks the
+ *     password (three failures lock the requester out for 20 minutes) and
+ *     sends the signed verdict back along the reversed route;
+ *   - if we are the REQUESTER waiting for our own verdict, it reassembles,
+ *     verifies the target's signature and parks the result for the caller.
+ * Intermediate hops never reach this function: the dispatcher forwards
+ * those fragments before dispatching. */
+bool Respond_To_Virtual_Port_Access(uint32_t global_address,
+                                    e32_t *radio,
+                                    ftp_client_t *ftp,
+                                    const radio_packet_t *request,
+                                    mpz_t private_rsa_exponent,
+                                    mpz_t rsa_modulus);
+
+/* Pick up a verdict the target answered. Returns true once per verdict;
+ * *peer receives the target's address, *status one of the
+ * RADIO_BEWITCH_ACCESS_* codes and *lock_seconds the remaining lockout
+ * time (0 unless the verdict is DENIED_LOCKED). */
+bool radio_bewitch_result_pending(uint32_t *peer,
+                                  uint8_t *status,
+                                  uint16_t *lock_seconds);
+
+/* True when this node has been granted virtual-port access BY the peer
+ * (target-side bookkeeping: a SEND_VP_DATA from anyone not listed here is
+ * dropped, even if it decrypts). */
+bool radio_bewitch_grant_is_active(uint32_t peer);
+
+/* Sender side of the command channel: encrypt one command line under the
+ * DH shared secret (SHA-256 of the secret, as the private letters do),
+ * route it to the target and wait for the target's completion ACK. The
+ * target decrypts it and forwards the plain text to its W5500 port 5000. */
+bool Send_Virtual_Port_Data(uint32_t global_address,
+                            uint32_t target_global_address,
+                            const char *command,
+                            mpz_t shared_secret,
+                            e32_t *radio,
+                            ftp_client_t *ftp);
+
+/* Receiver side: reassemble one command, verify the sender is a granted
+ * peer, decrypt it under the shared secret and hand the plain text back
+ * through command_out. Returns false for anything that is not a decryptable
+ * command from a peer we granted. */
+bool Respond_To_Virtual_Port_Data(uint32_t global_address,
+                                  e32_t *radio,
+                                  ftp_client_t *ftp,
+                                  const radio_packet_t *request,
+                                  mpz_t shared_secret,
+                                  char *command_out,
+                                  size_t command_out_size);
 
 /* Step 1 of a DH exchange, run by the node that WANTS a secret with a
  * distant node: generate p and g^a mod p, sign it, and fragment it onto the

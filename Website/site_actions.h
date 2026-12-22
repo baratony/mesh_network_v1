@@ -56,6 +56,28 @@ bool site_action_keys_regenerate(void);
 bool site_action_node_test(const char *target);
 const char *site_action_node_test_status(void);
 
+/* --- Bewitching ----------------------------------------------------------
+ * The remote virtual-port control page. "Bewitching" a node asks it for
+ * virtual-port access: the target checks its trusted_nodes.txt (rows of
+ * GLOBALADDRESS,access_password), verifies the access password, and answers
+ * with a grant or a denial. A granted peer then runs the usual Diffie-Hellman
+ * exchange, and commands typed on the page travel encrypted through the mesh
+ * to the target, which delivers them to its command port (TCP 5000).
+ *
+ * target: the eight-digit global address of the node to bewitch.
+ * password: the access password that node's trusted_nodes.txt expects
+ *           (1..32 characters, no spaces or commas).
+ * command:  one line of text to run on an already-granted peer.
+ *
+ * Each returns false when the node is busy or the input is unusable. The
+ * status and peer-list getters are polled by the page to show what happened;
+ * the strings they return are owned by mesh_network_v1.c and stay valid
+ * until the next bewitch action. */
+bool site_action_bewitch_request(const char *target, const char *password);
+bool site_action_bewitch_command(const char *target, const char *command);
+const char *site_action_bewitch_status(void);
+const char *site_action_bewitch_peers(void);
+
 #ifdef __cplusplus
 }
 #endif

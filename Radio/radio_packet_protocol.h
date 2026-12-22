@@ -142,6 +142,24 @@ typedef enum
     RADIO_CMD_TEST_PROBE      = 0xB3,
     RADIO_CMD_TEST_REPLY      = 0xB4,
 
+    /* --- BEWITCH: remote virtual-port control -------------------------
+     * REQUEST_VIRTUAL_PORT_ACCESS is the ask: "let me run commands on
+     * you". It is addressed to ONE node, carries the access password
+     * sealed under that node's public key and signed by the requester,
+     * and is answered by the same command carrying the verdict
+     * (granted / not trusted / wrong password / locked out). The target
+     * checks trusted_nodes.txt before anything else, so an unlisted
+     * requester is rejected immediately.
+     *
+     * SEND_VP_DATA is the command channel itself: once a peer is granted
+     * access, the two nodes run the same Diffie-Hellman exchange the
+     * private letters use, and every command travels encrypted under the
+     * secret that produced. The target decrypts it and hands the plain
+     * text to the W5500 command port (TCP 5000) for a local program to
+     * act on. Both commands are routed, never broadcast. */
+    RADIO_CMD_REQUEST_VIRTUAL_PORT_ACCESS = 0xB5,
+    RADIO_CMD_SEND_VP_DATA               = 0xB6,
+
     /* (the duplicated tail of the original enum has been folded into the
      * groups above - the numeric values are unchanged) */
 } radio_command_t;

@@ -741,6 +741,64 @@ static void site_dispatch(void)
         site_send_status(202, "queued");
         return;
     }
+    else if (strcmp(action, "bewitch_request") == 0)
+    {
+        /* The target's address and the access password both go in the
+         * query: neither is ever long. */
+        site_decode_arg(query, "target", arg_first, sizeof(arg_first));
+        site_decode_arg(query, "password", arg_body, sizeof(arg_body));
+
+        if (!site_action_bewitch_request(arg_first, arg_body))
+        {
+            site_send_status(400, "The node address or the access password "
+                                 "is unusable, or a request is already "
+                                 "pending.");
+            return;
+        }
+        site_send_status(202, "queued");
+        return;
+    }
+    else if (strcmp(action, "bewitch_command") == 0)
+    {
+        /* The peer goes in the query, the command line in the POST body. */
+        bool target_found = site_decode_arg(query, "target", arg_first,
+                                            sizeof(arg_first));
+
+        size_t body_length = (separator != NULL)
+                                 ? request_length -
+                                       (size_t)(body - request_buffer)
+                                 : 0u;
+        if (body_length >= sizeof(arg_body))
+            body_length = sizeof(arg_body) - 1u;
+        memcpy(arg_body, body, body_length);
+        arg_body[body_length] = '\0';
+
+        if (!target_found || arg_first[0] == '\0' || arg_body[0] == '\0')
+        {
+            site_send_status(400, "A peer address and a command are "
+                                 "both required.");
+            return;
+        }
+
+        if (!site_action_bewitch_command(arg_first, arg_body))
+        {
+            site_send_status(409, "Another command is already pending, or "
+                                 "the command is not a single line.");
+            return;
+        }
+        site_send_status(202, "queued");
+        return;
+    }
+    else if (strcmp(action, "bewitch_status") == 0)
+    {
+        site_send_status(200, site_action_bewitch_status());
+        return;
+    }
+    else if (strcmp(action, "bewitch_peers") == 0)
+    {
+        site_send_status(200, site_action_bewitch_peers());
+        return;
+    }
     else if (strcmp(action, "node_test_start") == 0)
     {
         printf("[HTTP] Node diagnostics start requested\n");

@@ -84,6 +84,7 @@ add_executable(mesh_network_v1
     Website/site_server.c
     Website/site_assets.c
     Website/site_stats.c
+    Website/vp_port_server.c
     Radio/ebyte_e32.c
     Radio/radio.c
     Radio/radio_packet_protocol.c
