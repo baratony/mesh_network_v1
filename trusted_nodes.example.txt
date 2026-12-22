@@ -1,0 +1,18 @@
+# trusted_nodes.txt -- the bewitch permission list of a node.
+#
+# Upload this file to the FTP server (or the node's microSD card) under the
+# name trusted_nodes.txt. One row per node that may bewitch this node:
+#
+#     GLOBALADDRESS,access_password
+#
+#   - GLOBALADDRESS is the eight-digit hex global address of the node that
+#     is allowed to request virtual-port access (e.g. 000A1B2C).
+#   - access_password is 1..32 printable characters, no spaces or commas.
+#
+# Behaviour:
+#   - a requester not listed here is rejected immediately;
+#   - a listed requester with the wrong password is denied;
+#   - three wrong passwords in a row lock that requester out for 20 minutes.
+#
+# Comments (lines starting with #) and blank lines are ignored.
+000A1B2C,example-password

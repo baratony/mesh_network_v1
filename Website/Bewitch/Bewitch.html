@@ -1,0 +1,676 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Bewitching</title>
+
+<style>
+:root {
+    --black: #0b0a08;
+    --panel: #15120e;
+    --panel-light: #211910;
+    --brown: #382719;
+    --gold: #b58a4c;
+    --gold-light: #dfbd80;
+    --border: #594027;
+    --text: #d4c4a5;
+    --muted: #8d7c63;
+    --red: #642c22;
+    --green: #244d2d;
+    --violet: #3a2d4d;
+}
+
+* {
+    box-sizing: border-box;
+}
+
+body {
+    margin: 0;
+    background: var(--black);
+    color: var(--text);
+    font-family: Georgia, "Times New Roman", serif;
+    font-size: 14px;
+}
+
+/* HEADER */
+
+header {
+    padding: 20px 26px;
+    background: #100d09;
+    border-bottom: 2px solid var(--gold);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 20px;
+    flex-wrap: wrap;
+}
+
+.brand h1 {
+    margin: 0;
+    color: var(--gold-light);
+    font-size: clamp(26px, 4vw, 38px);
+    font-weight: normal;
+    letter-spacing: 1px;
+    font-variant: small-caps;
+}
+
+.brand p {
+    margin: 5px 0 0;
+    color: var(--muted);
+    font-style: italic;
+}
+
+nav {
+    display: flex;
+    gap: 6px;
+}
+
+nav button,
+nav .nav-link {
+    display: inline-block;
+    padding: 10px 16px;
+    color: var(--gold-light);
+    background: transparent;
+    border: 1px solid var(--border);
+    font: inherit;
+    cursor: pointer;
+    text-decoration: none;
+}
+
+nav button:hover,
+nav .nav-link:hover {
+    background: var(--brown);
+    border-color: var(--gold);
+}
+
+/* MAIN LAYOUT */
+
+.layout {
+    display: grid;
+    grid-template-columns: 210px minmax(0, 1fr);
+    min-height: calc(100vh - 110px);
+}
+
+/* SIDEBAR */
+
+.sidebar {
+    padding: 20px 12px;
+    background: #100e0b;
+    border-right: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+}
+
+.sidebar-heading {
+    padding: 9px;
+    margin-bottom: 8px;
+    color: var(--gold);
+    border-bottom: 1px solid var(--border);
+    text-transform: uppercase;
+    letter-spacing: 2px;
+    font-size: 11px;
+}
+
+.side-link {
+    padding: 12px 10px;
+    margin-bottom: 3px;
+    color: var(--text);
+    border-left: 3px solid transparent;
+    text-decoration: none;
+}
+
+.side-link.active {
+    background: #291c13;
+    border-left-color: var(--gold);
+    color: var(--gold-light);
+}
+
+.sidebar-note {
+    margin-top: auto;
+    padding: 16px 5px;
+    color: var(--muted);
+    font-size: 12px;
+    font-style: italic;
+    line-height: 1.8;
+    text-align: center;
+    border-top: 1px solid var(--border);
+}
+
+/* MAIN CONTENT */
+
+.main {
+    min-width: 0;
+    padding: 22px;
+}
+
+.panel {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    margin-bottom: 20px;
+}
+
+.panel-heading {
+    padding: 14px 17px;
+    background: #21180f;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+}
+
+.panel-heading h2 {
+    margin: 0;
+    color: var(--gold-light);
+    font-size: 22px;
+    font-weight: normal;
+    font-variant: small-caps;
+}
+
+.panel-body {
+    padding: 18px 17px;
+}
+
+/* FORMS */
+
+.form-row {
+    margin-bottom: 14px;
+}
+
+.form-row label {
+    display: block;
+    margin-bottom: 7px;
+    color: var(--gold);
+}
+
+.form-row input,
+.form-row select,
+.form-row textarea {
+    display: block;
+    width: 100%;
+    padding: 10px;
+    background: #0c0a08;
+    border: 1px solid var(--border);
+    color: var(--text);
+    font-family: Georgia, "Times New Roman", serif;
+    font-size: 13px;
+}
+
+.form-row input:focus,
+.form-row select:focus,
+.form-row textarea:focus {
+    outline: 1px solid var(--gold);
+}
+
+.form-row textarea {
+    height: 90px;
+    resize: vertical;
+}
+
+.cast-button {
+    padding: 10px 24px;
+    background: var(--violet);
+    border: 1px solid #6d5a8c;
+    color: #e4d8f0;
+    font-family: Georgia, "Times New Roman", serif;
+    font-size: 14px;
+    cursor: pointer;
+}
+
+.cast-button:hover {
+    background: #4d3c66;
+}
+
+.cast-button:disabled {
+    opacity: 0.5;
+    cursor: default;
+}
+
+/* STATUS */
+
+.status-line {
+    padding: 12px 17px;
+    border-top: 1px solid var(--border);
+    color: var(--muted);
+    font-size: 13px;
+    font-style: italic;
+}
+
+.status-line.good {
+    color: #9dc79a;
+}
+
+.status-line.bad {
+    color: #d09a8a;
+}
+
+.granted-list {
+    padding: 10px 17px;
+    color: var(--text);
+}
+
+.granted-list span {
+    display: inline-block;
+    margin: 4px 8px 4px 0;
+    padding: 6px 12px;
+    background: var(--panel-light);
+    border: 1px solid var(--border);
+    color: var(--gold-light);
+}
+
+.hint {
+    color: var(--muted);
+    font-size: 12px;
+    font-style: italic;
+}
+
+/* FOOTER */
+
+footer {
+    padding: 18px;
+    border-top: 1px solid var(--border);
+    color: var(--muted);
+    font-size: 12px;
+    text-align: center;
+}
+
+/* MOBILE */
+
+@media (max-width: 650px) {
+    header {
+        padding: 16px;
+    }
+
+    .layout {
+        grid-template-columns: 115px minmax(0, 1fr);
+    }
+
+    .sidebar {
+        padding: 12px 6px;
+    }
+
+    .main {
+        padding: 10px 6px;
+    }
+
+    nav button,
+    nav .nav-link {
+        padding: 8px;
+        font-size: 12px;
+    }
+}
+</style>
+</head>
+
+<body>
+
+<header>
+    <div class="brand">
+        <h1>The Bewitching Chamber</h1>
+        <p>Speak your incantations to nodes you have bound.</p>
+    </div>
+
+    <nav>
+        <a class="nav-link" href="/index.html">Home</a>
+        <a class="nav-link" href="/Discussion_Hall/Discussion_Hall.html">Discussion Hall</a>
+        <a class="nav-link" href="/Post_Office/Post_Office.html">Post Office</a>
+        <button onclick="refreshPeers()">Refresh</button>
+        <span id="siteRefreshStatus" role="status" aria-live="polite"></span>
+    </nav>
+</header>
+
+<div class="layout">
+
+    <aside class="sidebar">
+        <div class="sidebar-heading">Chambers</div>
+        <a class="side-link" href="/index.html">Home</a>
+        <a class="side-link" href="/Discussion_Hall/Discussion_Hall.html">Discussion Hall</a>
+        <a class="side-link" href="/Post_Office/Post_Office.html">Post Office</a>
+        <a class="side-link active" href="/Bewitch/Bewitch.html" aria-current="page">Bewitching</a>
+        <a class="side-link" href="/Kings_Court/Kings_Court.html">Curia Regis</a>
+
+        <div class="sidebar-note">
+            A node accepts a binding only if its trusted list names the
+            binder, and the password matches. Three wrong passwords and the
+            door is barred for twenty minutes.
+        </div>
+    </aside>
+
+    <main class="main">
+
+        <!-- BEWITCHING A NODE -->
+
+        <section class="panel">
+            <div class="panel-heading">
+                <h2>Bewitch a Node</h2>
+                <span class="hint" id="bewitchHint">idle</span>
+            </div>
+            <div class="panel-body">
+                <form id="bewitchForm">
+                    <div class="form-row">
+                        <label for="bewitchTarget">Node to bind (8-digit global address):</label>
+                        <input id="bewitchTarget" type="text" maxlength="10"
+                               placeholder="e.g. 000A1B2C" autocomplete="off">
+                    </div>
+                    <div class="form-row">
+                        <label for="bewitchPassword">Access password:</label>
+                        <input id="bewitchPassword" type="password" maxlength="32"
+                               placeholder="The password that node expects"
+                               autocomplete="off">
+                    </div>
+                    <button class="cast-button" type="submit" id="bewitchButton">
+                        Request Virtual Port Access
+                    </button>
+                </form>
+            </div>
+            <div class="status-line" id="bewitchStatus">
+                The sealed request will travel through the mesh to the node
+                and come back with its verdict.
+            </div>
+        </section>
+
+        <!-- BOUND NODES -->
+
+        <section class="panel">
+            <div class="panel-heading">
+                <h2>Bound Nodes</h2>
+                <span class="hint" id="peerCount">Loading...</span>
+            </div>
+            <div class="granted-list" id="peerList">
+                <span class="hint">No nodes are bound yet.</span>
+            </div>
+        </section>
+
+        <!-- CASTING COMMANDS -->
+
+        <section class="panel">
+            <div class="panel-heading">
+                <h2>Cast a Command</h2>
+                <span class="hint" id="commandHint">idle</span>
+            </div>
+            <div class="panel-body">
+                <form id="commandForm">
+                    <div class="form-row">
+                        <label for="commandTarget">To which bound node:</label>
+                        <select id="commandTarget">
+                            <option value="">(bind a node first)</option>
+                        </select>
+                    </div>
+                    <div class="form-row">
+                        <label for="commandText">The command (one line):</label>
+                        <textarea id="commandText" maxlength="900"
+                                  placeholder="One line of text..."></textarea>
+                    </div>
+                    <button class="cast-button" type="submit" id="commandButton">
+                        Send Command
+                    </button>
+                    <p class="hint">
+                        The command travels encrypted through the mesh. On the
+                        bound node it is decrypted and delivered to port 5000,
+                        where a waiting program acts upon it.
+                    </p>
+                </form>
+            </div>
+            <div class="status-line" id="commandStatus">
+                Bind a node before its commands can be cast.
+            </div>
+        </section>
+
+    </main>
+
+</div>
+
+<footer>
+    The Bewitching Chamber · Where remote hands reach across the mesh
+</footer>
+
+<script>
+let statusTimer = null;
+
+function setStatus(elementId, text, tone) {
+    const element = document.getElementById(elementId);
+    element.textContent = text;
+    element.classList.remove("good", "bad");
+    if (tone === "good") element.classList.add("good");
+    if (tone === "bad") element.classList.add("bad");
+}
+
+async function refreshPeers() {
+    const status = document.getElementById("siteRefreshStatus");
+    status.textContent = "Refreshing bound nodes...";
+
+    try {
+        const response = await fetch("/action/bewitch_peers", {
+            cache: "no-store"
+        });
+        if (!response.ok) {
+            throw new Error("HTTP " + response.status);
+        }
+
+        const text = (await response.text()).trim();
+        const peers = text === "" ? [] : text.split(",");
+
+        const select = document.getElementById("commandTarget");
+        const list = document.getElementById("peerList");
+        const previous = select.value;
+
+        select.innerHTML = "";
+        if (peers.length === 0) {
+            const placeholder = document.createElement("option");
+            placeholder.value = "";
+            placeholder.textContent = "(bind a node first)";
+            select.appendChild(placeholder);
+            list.innerHTML =
+                '<span class="hint">No nodes are bound yet.</span>';
+        } else {
+            peers.forEach((peer) => {
+                const option = document.createElement("option");
+                option.value = peer;
+                option.textContent = peer;
+                select.appendChild(option);
+
+                const chip = document.createElement("span");
+                chip.textContent = peer;
+                list.appendChild(chip);
+            });
+            if (previous) select.value = previous;
+        }
+
+        document.getElementById("peerCount").textContent =
+            peers.length + (peers.length === 1 ? " node" : " nodes") + " bound";
+
+        status.textContent = "Bound nodes refreshed.";
+    } catch (error) {
+        status.textContent = error.message;
+    }
+}
+
+function watchBewitchStatus(doneMessage) {
+    /* Poll the node until the bewitch request settles: the sealed ask,
+     * the verdict, and (on a grant) the key exchange all happen on the
+     * node, out of sight of the browser. */
+    const button = document.getElementById("bewitchButton");
+    button.disabled = true;
+
+    let attempts = 0;
+
+    statusTimer = setInterval(async () => {
+        ++attempts;
+
+        try {
+            const response = await fetch("/action/bewitch_status", {
+                cache: "no-store"
+            });
+            if (!response.ok) {
+                throw new Error("HTTP " + response.status);
+            }
+
+            const text = (await response.text()).trim();
+
+            if (text.startsWith("granted") || text.startsWith("connected")) {
+                clearInterval(statusTimer);
+                statusTimer = null;
+                setStatus("bewitchStatus", doneMessage || text, "good");
+                setStatus("bewitchHint", text, "good");
+                button.disabled = false;
+                await refreshPeers();
+                return;
+            }
+
+            if (text.startsWith("denied") || text.startsWith("failed")) {
+                clearInterval(statusTimer);
+                statusTimer = null;
+                setStatus("bewitchStatus", text, "bad");
+                setStatus("bewitchHint", text, "bad");
+                button.disabled = false;
+                return;
+            }
+
+            setStatus("bewitchStatus", text);
+
+            if (attempts >= 120) {
+                clearInterval(statusTimer);
+                statusTimer = null;
+                setStatus("bewitchStatus",
+                          "The node gave no answer in time.", "bad");
+                button.disabled = false;
+            }
+        } catch (error) {
+            clearInterval(statusTimer);
+            statusTimer = null;
+            setStatus("bewitchStatus", error.message, "bad");
+            button.disabled = false;
+        }
+    }, 1000);
+}
+
+document.getElementById("bewitchForm").addEventListener(
+    "submit",
+    async function(event) {
+        event.preventDefault();
+
+        const target = document.getElementById("bewitchTarget").value.trim();
+        const password = document.getElementById("bewitchPassword").value;
+
+        if (target === "" || password === "") {
+            setStatus("bewitchStatus",
+                      "Both a node address and a password are required.",
+                      "bad");
+            return;
+        }
+
+        setStatus("bewitchStatus", "Sealing the request...");
+        setStatus("bewitchHint", "requesting");
+
+        try {
+            const response = await fetch(
+                "/action/bewitch_request" +
+                "?target=" + encodeURIComponent(target) +
+                "&password=" + encodeURIComponent(password),
+                { cache: "no-store" }
+            );
+
+            const result = await response.text();
+            if (!response.ok) {
+                throw new Error(result || "HTTP " + response.status);
+            }
+
+            watchBewitchStatus();
+        } catch (error) {
+            setStatus("bewitchStatus",
+                      "Could not send the request: " + error.message, "bad");
+            setStatus("bewitchHint", "idle");
+        }
+    }
+);
+
+document.getElementById("commandForm").addEventListener(
+    "submit",
+    async function(event) {
+        event.preventDefault();
+
+        const target = document.getElementById("commandTarget").value;
+        const textarea = document.getElementById("commandText");
+        const command = textarea.value;
+
+        if (target === "" || command.trim() === "") {
+            setStatus("commandStatus",
+                      "Choose a bound node and write a command first.", "bad");
+            return;
+        }
+
+        const button = document.getElementById("commandButton");
+        button.disabled = true;
+        setStatus("commandStatus", "Encrypting and casting...");
+        setStatus("commandHint", "sending");
+
+        try {
+            const response = await fetch(
+                "/action/bewitch_command?target=" + encodeURIComponent(target),
+                {
+                    method: "POST",
+                    cache: "no-store",
+                    body: command
+                }
+            );
+
+            const result = await response.text();
+            if (!response.ok) {
+                throw new Error(result || "HTTP " + response.status);
+            }
+
+            /* Watch the node report what happened to the command. */
+            let attempts = 0;
+            const timer = setInterval(async () => {
+                ++attempts;
+
+                try {
+                    const statusResponse = await fetch(
+                        "/action/bewitch_status",
+                        { cache: "no-store" }
+                    );
+                    const text = (await statusResponse.text()).trim();
+
+                    if (text.startsWith("command delivered")) {
+                        clearInterval(timer);
+                        setStatus("commandStatus", text, "good");
+                        setStatus("commandHint", text, "good");
+                        textarea.value = "";
+                        button.disabled = false;
+                        return;
+                    }
+
+                    if (text.startsWith("failed")) {
+                        clearInterval(timer);
+                        setStatus("commandStatus", text, "bad");
+                        setStatus("commandHint", text, "bad");
+                        button.disabled = false;
+                        return;
+                    }
+
+                    if (attempts >= 60) {
+                        clearInterval(timer);
+                        setStatus("commandStatus",
+                                  "The node gave no answer in time.", "bad");
+                        button.disabled = false;
+                    }
+                } catch (error) {
+                    clearInterval(timer);
+                    setStatus("commandStatus", error.message, "bad");
+                    button.disabled = false;
+                }
+            }, 1000);
+        } catch (error) {
+            setStatus("commandStatus",
+                      "Could not cast the command: " + error.message, "bad");
+            button.disabled = false;
+        }
+    }
+);
+
+refreshPeers();
+</script>
+
+</body>
+</html>
