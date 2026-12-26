@@ -101,8 +101,8 @@
 static ftp_client_t node_ftp = {
     .server_ip = "192.168.12.109",
     .port = 21,
-    .username = "baratony",
-    .password = "zhz86603",
+    .username = "x",
+    .password = "x",
     .debug = 1,
 };
 
