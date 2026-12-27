@@ -271,6 +271,7 @@ static const struct
     { "/Discussion_Hall/current_discussion.txt", SITE_DISCUSSION_FILE },
     { "/Post_Office/private_mesagges.txt",       SITE_PRIVATE_MESSAGES_FILE },
     { "/local_neighbors.txt",                    SITE_LOCAL_NEIGHBORS_FILE },
+    { "/file_list.txt",                          "file_list" },
 };
 
 #define SITE_LEDGER_PAGE_COUNT \
@@ -320,6 +321,55 @@ static void site_send_plain(const char *body, size_t length)
 
     if (length > 0)
         site_send_all(body, length);
+}
+
+/* A file the browser should save: octet-stream with a filename hint, sent
+ * from the RAM buffer a completed download left behind. The filename comes
+ * from the query, so it is sanitised here: only the characters a vault name
+ * may contain survive, and nothing can break out of the header. */
+static void site_send_file(const uint8_t *body, size_t length,
+                           const char *filename)
+{
+    char safe_name[32];
+    size_t name_length = 0;
+
+    for (const char *c = filename; *c != '\0' && name_length < sizeof(safe_name) - 1u; ++c)
+    {
+        char character = *c;
+        bool allowed =
+            (character >= '0' && character <= '9') ||
+            (character >= 'a' && character <= 'z') ||
+            (character >= 'A' && character <= 'Z') ||
+            character == '.' || character == '_' || character == '-';
+        safe_name[name_length++] = allowed ? character : '_';
+    }
+    safe_name[name_length] = '\0';
+
+    char header[320];
+
+    int header_length = snprintf(header, sizeof(header),
+                          "HTTP/1.1 200 OK\r\n"
+                          "Content-Type: application/octet-stream\r\n"
+                          "Content-Length: %u\r\n"
+                          "Content-Disposition: attachment; filename=\"%s\"\r\n"
+                          "Cache-Control: no-store\r\n"
+                          "Connection: keep-alive\r\n"
+                          "\r\n",
+                          (unsigned)length,
+                          safe_name);
+
+    if (header_length < 0 || (size_t)header_length >= sizeof(header))
+        return;
+
+    if (site_send_all(header, (size_t)header_length) < 0)
+    {
+        printf("[HTTP] file header send failed for %s\n", safe_name);
+        return;
+    }
+
+    if (length > 0 &&
+        site_send_all((const char *)body, length) < 0)
+        printf("[HTTP] file body send failed for %s\n", safe_name);
 }
 
 /* --------------------------------------------------------------------------
@@ -662,6 +712,14 @@ static bool site_is_sensitive_action(const char *action)
         "bewitch_request",
         "bewitch_command",
         "node_test_start",
+        /* The file vault: uploading, downloading and removing files all
+         * change what the mesh stores, so they all need the admin token.
+         * The status endpoints stay open - they only report. */
+        "file_upload_begin",
+        "file_upload_data",
+        "file_upload_finish",
+        "file_download_start",
+        "file_delete",
     };
 
     for (size_t i = 0u;
@@ -996,6 +1054,141 @@ static void site_dispatch(void)
     else if (strcmp(action, "node_test_status") == 0)
     {
         site_send_status(200, site_action_node_test_status());
+        return;
+    }
+    /* --- the file vault (Archive page) -------------------------------- */
+    else if (strcmp(action, "file_upload_begin") == 0)
+    {
+        /* The name goes in the query; the declared size comes along as a
+         * second argument and is checked by the node, which knows the
+         * vault's size limits. */
+        char size_text[16];
+        site_decode_arg(query, "name", arg_first, sizeof(arg_first));
+        site_decode_arg(query, "size", size_text, sizeof(size_text));
+
+        uint32_t size = 0;
+        bool size_parsed = size_text[0] != '\0';
+
+        for (const char *c = size_text; *c != '\0'; ++c)
+        {
+            if (*c < '0' || *c > '9' || size > 100000000u)
+            {
+                /* Not a number, or absurdly long: the node refuses it
+                 * anyway, and a wrapped value must never look valid. */
+                size_parsed = false;
+                break;
+            }
+            size = size * 10u + (uint32_t)(*c - '0');
+        }
+
+        if (!size_parsed || arg_first[0] == '\0' ||
+            !site_action_file_upload_begin(arg_first, size))
+        {
+            site_send_status(400, "A file name and a size are required, "
+                                  "or the node is busy with another "
+                                  "upload.");
+            return;
+        }
+        site_send_status(200, "staging opened");
+        return;
+    }
+    else if (strcmp(action, "file_upload_data") == 0)
+    {
+        /* The name goes in the query, the base64 piece in the POST body:
+         * one request carries only so much, so the browser sends the file
+         * in pieces and the node appends them. */
+        site_decode_arg(query, "name", arg_first, sizeof(arg_first));
+
+        size_t body_length = (separator != NULL)
+                                 ? request_length -
+                                       (size_t)(body - request_buffer)
+                                 : 0u;
+        if (body_length >= sizeof(arg_body))
+            body_length = sizeof(arg_body) - 1u;
+        memcpy(arg_body, body, body_length);
+        arg_body[body_length] = '\0';
+
+        if (arg_first[0] == '\0' || arg_body[0] == '\0' ||
+            !site_action_file_upload_data(arg_first, arg_body))
+        {
+            site_send_status(400, "The piece was not accepted: the upload "
+                                  "is not open, the name does not match, "
+                                  "or the piece is not valid base64.");
+            return;
+        }
+        site_send_status(200, "accepted");
+        return;
+    }
+    else if (strcmp(action, "file_upload_finish") == 0)
+    {
+        site_decode_arg(query, "name", arg_first, sizeof(arg_first));
+
+        if (arg_first[0] == '\0' || !site_action_file_upload_finish(arg_first))
+        {
+            site_send_status(400, "The file is incomplete, or the upload "
+                                  "is not open.");
+            return;
+        }
+        site_send_status(202, "queued");
+        return;
+    }
+    else if (strcmp(action, "file_upload_status") == 0)
+    {
+        site_send_status(200, site_action_file_upload_status());
+        return;
+    }
+    else if (strcmp(action, "file_download_start") == 0)
+    {
+        site_decode_arg(query, "name", arg_first, sizeof(arg_first));
+
+        if (arg_first[0] == '\0' || !site_action_file_download_start(arg_first))
+        {
+            site_send_status(409, "A download is already queued or "
+                                  "running.");
+            return;
+        }
+        site_send_status(202, "queued");
+        return;
+    }
+    else if (strcmp(action, "file_download_status") == 0)
+    {
+        site_send_status(200, site_action_file_download_status());
+        return;
+    }
+    else if (strcmp(action, "file_download_data") == 0)
+    {
+        /* The bytes of a completed download, straight from the RAM buffer
+         * Core 1 pulled them into. */
+        site_decode_arg(query, "name", arg_first, sizeof(arg_first));
+
+        uint32_t length = 0;
+        const uint8_t *file = site_action_file_download_data(arg_first,
+                                                             &length);
+
+        if (file == NULL)
+        {
+            site_send_status(404, "That file is not downloaded here yet: "
+                                  "start the download and wait for it to "
+                                  "complete.");
+            return;
+        }
+
+        printf("[HTTP] serving downloaded file %s (%u bytes)\n",
+               arg_first,
+               (unsigned)length);
+        site_send_file(file, length, arg_first);
+        return;
+    }
+    else if (strcmp(action, "file_delete") == 0)
+    {
+        site_decode_arg(query, "name", arg_first, sizeof(arg_first));
+
+        if (arg_first[0] == '\0' || !site_action_file_delete(arg_first))
+        {
+            site_send_status(409, "Another removal is already queued.");
+            return;
+        }
+        site_send_status(202, "queued");
         return;
     }
     else

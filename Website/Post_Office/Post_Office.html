@@ -383,6 +383,102 @@ nav .nav-link:hover {
     display: none;
 }
 
+/* PARCEL BOX */
+
+.panel-body {
+    padding: 18px;
+}
+
+.parcel-intro {
+    color: var(--text);
+    line-height: 1.8;
+    margin: 0 0 12px;
+}
+
+.parcel-intro strong {
+    color: var(--gold-light);
+    font-weight: normal;
+}
+
+.parcel-actions {
+    display: flex;
+    gap: 10px;
+    flex-wrap: wrap;
+    align-items: center;
+    margin-top: 4px;
+}
+
+.parcel-actions button {
+    padding: 9px 14px;
+    background: transparent;
+    border: 1px solid var(--border);
+    color: var(--gold-light);
+    font: inherit;
+    cursor: pointer;
+}
+
+.parcel-actions button:hover {
+    background: var(--brown);
+    border-color: var(--gold);
+}
+
+.parcel-actions input[type="file"] {
+    padding: 8px;
+    background: var(--panel-light);
+    border: 1px solid var(--border);
+    color: var(--text);
+    font: inherit;
+}
+
+.file-table {
+    width: 100%;
+    border-collapse: collapse;
+    margin-top: 8px;
+}
+
+.file-table th,
+.file-table td {
+    padding: 9px 10px;
+    border-bottom: 1px solid var(--border);
+    text-align: left;
+    vertical-align: middle;
+}
+
+.file-table th {
+    color: var(--muted);
+    font-weight: normal;
+    text-transform: uppercase;
+    letter-spacing: 1px;
+    font-size: 11px;
+}
+
+.file-table td button {
+    padding: 6px 10px;
+    background: transparent;
+    border: 1px solid var(--border);
+    color: var(--gold-light);
+    font: inherit;
+    font-size: 12px;
+    cursor: pointer;
+}
+
+.file-table td button:hover {
+    background: var(--brown);
+    border-color: var(--gold);
+}
+
+.empty-note {
+    padding: 12px;
+    color: var(--muted);
+    font-style: italic;
+}
+
+.status-line {
+    margin-top: 12px;
+    color: var(--gold-light);
+    font-size: 13px;
+}
+
 /* FOOTER */
 
 footer {
@@ -465,35 +561,95 @@ footer {
 
         <div class="sidebar-heading">Mailbox</div>
 
-        <div class="folder active">
+        <div class="folder active" id="inboxFolder" onclick="showInbox()">
             Inbox
         </div>
 
+        <div class="folder" id="parcelBoxFolder" onclick="showParcelBox()">
+            Parcel Box
+        </div>
+
         <div class="sidebar-note">
-            Your inbox holds all letters received by this node.
+            Your inbox holds all letters received by this node; the parcel
+            box holds the files the mesh keeps for you.
         </div>
     </aside>
 
     <main class="main">
 
-        <section class="panel">
-            <div class="panel-heading">
-                <h2 id="listTitle">Inbox</h2>
-                <span class="message-count" id="messageCount">
-                    Loading...
-                </span>
-            </div>
+        <div id="inboxView">
+            <section class="panel">
+                <div class="panel-heading">
+                    <h2 id="listTitle">Inbox</h2>
+                    <span class="message-count" id="messageCount">
+                        Loading...
+                    </span>
+                </div>
 
-            <div id="emailList">
-                <div class="empty-inbox">Loading messages...</div>
-            </div>
-        </section>
+                <div id="emailList">
+                    <div class="empty-inbox">Loading messages...</div>
+                </div>
+            </section>
 
-        <section class="panel" id="messageViewer">
-            <div class="viewer-placeholder">
-                Select a sender to read their letter.
-            </div>
-        </section>
+            <section class="panel" id="messageViewer">
+                <div class="viewer-placeholder">
+                    Select a sender to read their letter.
+                </div>
+            </section>
+        </div>
+
+        <div id="parcelView" hidden>
+            <section class="panel">
+                <div class="panel-heading">
+                    <h2>The Parcel Registry</h2>
+                </div>
+                <div class="panel-body">
+                    <p class="parcel-intro">
+                        Every file the mesh keeps is listed here with its size, its owner, and
+                        how many pieces the mesh is holding for it. Each entry is signed by
+                        its owner; an entry that does not verify is never shown and never
+                        pulled.
+                    </p>
+                    <div class="parcel-actions">
+                        <button type="button" id="parcelRefreshButton">Refresh the list</button>
+                        <span id="parcelListStatus" role="status" aria-live="polite"></span>
+                    </div>
+                    <table class="file-table" id="fileTable" hidden>
+                        <thead>
+                            <tr>
+                                <th>Name</th>
+                                <th>Size</th>
+                                <th>Owner</th>
+                                <th>Pieces</th>
+                                <th>Actions</th>
+                            </tr>
+                        </thead>
+                        <tbody id="fileTableBody"></tbody>
+                    </table>
+                    <div class="empty-note" id="parcelEmptyNote">The registry is empty, or it could not be read.</div>
+                    <div class="status-line" id="parcelTransferStatus" role="status" aria-live="polite"></div>
+                </div>
+            </section>
+
+            <section class="panel">
+                <div class="panel-heading">
+                    <h2>Send a File</h2>
+                </div>
+                <div class="panel-body">
+                    <p class="parcel-intro">
+                        Choose a file and the mesh will split it into pieces and ask the nodes
+                        near you to keep them. A node keeps a piece only if it has room for
+                        the whole file plus a tenth again. Files up to
+                        <strong>16&nbsp;KiB</strong>.
+                    </p>
+                    <div class="parcel-actions">
+                        <input type="file" id="parcelFileInput">
+                        <button type="button" id="parcelUploadButton">Send to the mesh</button>
+                        <span id="parcelUploadStatus" role="status" aria-live="polite"></span>
+                    </div>
+                </div>
+            </section>
+        </div>
 
     </main>
 
@@ -630,6 +786,11 @@ async function refreshSiteData() {
             const refreshState = (await response.text()).trim();
             if (refreshState === "complete") {
                 await loadMessages();
+                /* The parcel registry is republished by the same refresh,
+                 * so the list on screen is the one the node just read. */
+                if (!document.getElementById("parcelView").hidden) {
+                    await loadParcelRegistry();
+                }
                 status.textContent = "Site data refreshed.";
                 return;
             }
@@ -751,6 +912,354 @@ function toggleCompose() {
     document.getElementById("composeWindow")
         .classList.toggle("compose-collapsed");
 }
+
+/* --- the parcel box: files the mesh keeps --------------------------------
+ * The Post Office has two rooms now: the Inbox, which holds letters, and
+ * the Parcel Box, which holds files. The buttons below are the whole file
+ * vault as far as a browser is concerned: the registry of files the mesh
+ * keeps, and the upload, download and remove controls for them.
+ *
+ * The name rule is mirrored from the node: 1..24 characters, letters,
+ * digits, '.', '_' and '-', starting with a letter or a digit. A name that
+ * breaks the rule is refused here, before any request leaves the browser. */
+
+const NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,23}$/;
+const MAX_FILE_SIZE = 16384;
+/* One POST carries this many base64 characters (864 file bytes); the node
+ * appends the pieces and checks the whole file when it is finished. */
+const PIECE_BYTES = 864;
+
+function sleep(ms) {
+    return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+function showInbox() {
+    document.getElementById("inboxFolder").classList.add("active");
+    document.getElementById("parcelBoxFolder").classList.remove("active");
+    document.getElementById("inboxView").hidden = false;
+    document.getElementById("parcelView").hidden = true;
+}
+
+function showParcelBox() {
+    document.getElementById("inboxFolder").classList.remove("active");
+    document.getElementById("parcelBoxFolder").classList.add("active");
+    document.getElementById("inboxView").hidden = true;
+    document.getElementById("parcelView").hidden = false;
+    loadParcelRegistry();
+}
+
+function setParcelStatus(text) {
+    document.getElementById("parcelTransferStatus").textContent = text;
+}
+
+/* --- the registry list ---------------------------------------------------- */
+
+async function loadParcelRegistry() {
+    const button = document.getElementById("parcelRefreshButton");
+    const status = document.getElementById("parcelListStatus");
+    const table = document.getElementById("fileTable");
+    const body = document.getElementById("fileTableBody");
+    const emptyNote = document.getElementById("parcelEmptyNote");
+
+    button.disabled = true;
+    status.textContent = "Reading the registry...";
+
+    try {
+        const response = await fetch("/file_list.txt", {
+            cache: "no-store"
+        });
+
+        if (!response.ok) {
+            throw new Error("HTTP " + response.status);
+        }
+
+        const text = await response.text();
+        const lines = text.split(/\r?\n/).filter(line => line !== "");
+
+        body.innerHTML = "";
+
+        lines.forEach(line => {
+            const parts = line.split("|");
+            if (parts.length < 4) return;
+
+            const name = parts[0].trim();
+            const size = parts[1].trim();
+            const owner = parts[2].trim();
+            const chunks = parts[3].trim();
+
+            if (!NAME_PATTERN.test(name)) return;
+
+            const row = document.createElement("tr");
+
+            const nameCell = document.createElement("td");
+            nameCell.textContent = name;
+            row.appendChild(nameCell);
+
+            const sizeCell = document.createElement("td");
+            sizeCell.textContent = size + " B";
+            row.appendChild(sizeCell);
+
+            const ownerCell = document.createElement("td");
+            ownerCell.textContent = owner;
+            row.appendChild(ownerCell);
+
+            const chunksCell = document.createElement("td");
+            chunksCell.textContent = chunks;
+            row.appendChild(chunksCell);
+
+            const actionsCell = document.createElement("td");
+
+            const downloadButton = document.createElement("button");
+            downloadButton.type = "button";
+            downloadButton.textContent = "Download";
+            downloadButton.addEventListener("click", () => downloadFile(name, downloadButton));
+
+            const removeButton = document.createElement("button");
+            removeButton.type = "button";
+            removeButton.textContent = "Remove";
+            removeButton.addEventListener("click", () => deleteFile(name, removeButton));
+
+            actionsCell.appendChild(downloadButton);
+            actionsCell.appendChild(document.createTextNode(" "));
+            actionsCell.appendChild(removeButton);
+            row.appendChild(actionsCell);
+
+            body.appendChild(row);
+        });
+
+        if (lines.length === 0) {
+            table.hidden = true;
+            emptyNote.hidden = false;
+            emptyNote.textContent =
+                "The registry is empty: no file has been sent to this mesh yet.";
+        } else {
+            table.hidden = false;
+            emptyNote.hidden = true;
+        }
+
+        status.textContent =
+            lines.length === 0
+                ? ""
+                : lines.length + (lines.length === 1 ? " file" : " files") + " registered.";
+    } catch (error) {
+        emptyNote.hidden = false;
+        emptyNote.textContent =
+            "The registry could not be read. " + error.message;
+        status.textContent = "";
+    } finally {
+        button.disabled = false;
+    }
+}
+
+/* --- download ------------------------------------------------------------- */
+
+async function downloadFile(name, button) {
+    button.disabled = true;
+    setParcelStatus("Pulling \"" + name + "\" from the mesh...");
+
+    try {
+        const start = await fetch("/action/file_download_start?name=" + encodeURIComponent(name), {
+            cache: "no-store"
+        });
+        if (!start.ok && start.status !== 409) {
+            throw new Error("The download could not be started (HTTP " + start.status + ").");
+        }
+
+        /* Wait for the pull: the node tries the closest holders first and
+         * checks the whole file against the registry's fingerprint before
+         * it is served. */
+        while (true) {
+            await sleep(1000);
+
+            const status = await fetch("/action/file_download_status", {
+                cache: "no-store"
+            });
+            if (!status.ok) {
+                throw new Error("Could not check the download status.");
+            }
+
+            const text = (await status.text()).trim();
+
+            if (text.startsWith("complete")) {
+                break;
+            }
+            if (text.startsWith("failed") || text === "idle") {
+                throw new Error("The download failed: " + text + ".");
+            }
+        }
+
+        const file = await fetch("/action/file_download_data?name=" + encodeURIComponent(name), {
+            cache: "no-store"
+        });
+        if (!file.ok) {
+            throw new Error("The file could not be served (HTTP " + file.status + ").");
+        }
+
+        const blob = await file.blob();
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        link.href = url;
+        link.download = name;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        URL.revokeObjectURL(url);
+
+        setParcelStatus("\"" + name + "\" was downloaded.");
+    } catch (error) {
+        setParcelStatus(error.message);
+    } finally {
+        button.disabled = false;
+    }
+}
+
+/* --- remove --------------------------------------------------------------- */
+
+async function deleteFile(name, button) {
+    button.disabled = true;
+    setParcelStatus("Removing \"" + name + "\" from the mesh...");
+
+    try {
+        const response = await fetch("/action/file_delete?name=" + encodeURIComponent(name), {
+            cache: "no-store"
+        });
+        if (!response.ok) {
+            throw new Error("The removal could not be queued (HTTP " + response.status + ").");
+        }
+
+        /* The removal wave needs a moment to reach every node and for the
+         * registry to change, so the list is refreshed after a pause. */
+        await sleep(4000);
+        await loadParcelRegistry();
+
+        setParcelStatus("\"" + name + "\" was removed.");
+    } catch (error) {
+        setParcelStatus(error.message);
+    } finally {
+        button.disabled = false;
+    }
+}
+
+/* --- upload --------------------------------------------------------------- */
+
+async function sendFile(file) {
+    const name = file.name;
+    const status = document.getElementById("parcelUploadStatus");
+    const button = document.getElementById("parcelUploadButton");
+
+    if (!NAME_PATTERN.test(name)) {
+        status.textContent =
+            "The file name \"" + name + "\" cannot be used: only letters, digits, " +
+            "'.', '_' and '-' are allowed, up to 24 characters.";
+        return;
+    }
+
+    if (file.size === 0 || file.size > MAX_FILE_SIZE) {
+        status.textContent =
+            "The file must be between 1 byte and 16384 bytes.";
+        return;
+    }
+
+    button.disabled = true;
+    status.textContent = "Opening the upload...";
+
+    try {
+        const begin = await fetch(
+            "/action/file_upload_begin?name=" + encodeURIComponent(name) +
+            "&size=" + file.size,
+            { cache: "no-store" }
+        );
+        if (!begin.ok) {
+            throw new Error("The upload could not be opened (HTTP " + begin.status + ").");
+        }
+
+        /* Read the whole file and send it in base64 pieces. */
+        const bytes = new Uint8Array(await file.arrayBuffer());
+
+        for (let offset = 0; offset < bytes.length; offset += PIECE_BYTES) {
+            const slice = bytes.subarray(offset, Math.min(offset + PIECE_BYTES, bytes.length));
+
+            let binary = "";
+            for (let i = 0; i < slice.length; ++i) {
+                binary += String.fromCharCode(slice[i]);
+            }
+
+            const piece = btoa(binary);
+
+            const response = await fetch(
+                "/action/file_upload_data?name=" + encodeURIComponent(name),
+                {
+                    method: "POST",
+                    body: piece,
+                    cache: "no-store"
+                }
+            );
+
+            if (!response.ok) {
+                throw new Error(
+                    "Piece at byte " + offset + " was refused (HTTP " + response.status + ")."
+                );
+            }
+
+            status.textContent =
+                "Sending piece " + Math.floor(offset / PIECE_BYTES + 1) +
+                " of " + Math.ceil(bytes.length / PIECE_BYTES) + "...";
+        }
+
+        const finish = await fetch("/action/file_upload_finish?name=" + encodeURIComponent(name), {
+            cache: "no-store"
+        });
+        if (!finish.ok) {
+            throw new Error("The upload could not be finished (HTTP " + finish.status + ").");
+        }
+
+        status.textContent = "The mesh is splitting and distributing the file...";
+
+        /* Wait for the mesh to say what happened. */
+        let final_text = "";
+        while (true) {
+            await sleep(1500);
+
+            const poll = await fetch("/action/file_upload_status", {
+                cache: "no-store"
+            });
+            if (!poll.ok) {
+                throw new Error("Could not check the upload status.");
+            }
+
+            const text = (await poll.text()).trim();
+
+            if (text.startsWith("complete")) {
+                final_text = text;
+                break;
+            }
+            if (text.startsWith("failed") || text === "idle") {
+                throw new Error("The upload failed: " + text + ".");
+            }
+        }
+
+        status.textContent = final_text;
+
+        await loadParcelRegistry();
+        setParcelStatus("\"" + name + "\" was sent to the mesh.");
+    } catch (error) {
+        status.textContent = error.message;
+    } finally {
+        button.disabled = false;
+    }
+}
+
+document.getElementById("parcelRefreshButton").addEventListener("click", loadParcelRegistry);
+
+document.getElementById("parcelUploadButton").addEventListener("click", () => {
+    const input = document.getElementById("parcelFileInput");
+    if (!input.files || input.files.length === 0) {
+        document.getElementById("parcelUploadStatus").textContent =
+            "Choose a file first.";
+        return;
+    }
+    sendFile(input.files[0]);
+});
 
 document.getElementById("composeForm").addEventListener(
     "submit",

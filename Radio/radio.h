@@ -520,6 +520,242 @@ bool Respond_To_Virtual_Port_Data(uint32_t global_address,
                                   char *command_out,
                                   size_t command_out_size);
 
+/* -------------------------------------------------------------------------
+ * THE FILE VAULT (global_file_list.txt)
+ *
+ * Nodes can hold FILES for each other, not just graph rows and keys. A file
+ * is cut into RADIO_FILE_CHUNK_SIZE-byte chunks and spread over the nodes
+ * that accept them; who holds which chunk is recorded in
+ * global_file_list.txt, ONE SIGNED ENTRY per file:
+ *
+ *     name:size:sha256_of_file:owner:chunk_holders:owner_signature
+ *
+ * chunk_holders is "<index>:<addr>,<addr> <index>:<addr> ..." (8-hex-digit
+ * global addresses). The signature is an RSA-SHA256 signature by the OWNER's
+ * private key over everything before it, so every node that reads the list
+ * can prove an entry is genuine before trusting it - a malicious node cannot
+ * claim to hold chunks it does not, or tamper with the list, without the
+ * signature check failing. The private exponent is NEVER written anywhere by
+ * any of this: only signatures and public moduli ever leave a node.
+ *
+ * The six radio commands that implement this (0xB7..0xBC) are documented in
+ * radio_packet_protocol.h. The functions below are the whole vault: the
+ * uploader's pipeline, the puller's pipeline, the two waves, the boot-time
+ * list pull, and the six packet handlers.
+ *
+ * STORAGE RULE (enforced at every point where a node is about to store file
+ * data): a node must have room for the file PLUS a 10% safety margin -
+ * a 10 KiB file needs at least 11 KiB free - so a node never runs out of
+ * storage mid-transfer. mesh_storage_get_free() (ftp_client.h) supplies the
+ * real number on the microSD backend and the documented budget on the
+ * FTP-server backend.
+ *
+ * Storage layout on the node's own storage (no key material is ever stored
+ * by any of this - see Security_Audit findings 02/11):
+ *   meshfile_<name>              the node's own whole copy of a file
+ *   meshchunk_<token>_<index>    one accepted chunk; <token> is the first
+ *                                4 bytes of SHA-256(name) in hex, so the
+ *                                name never has to be stored twice and two
+ *                                files with the same name from different
+ *                                owners cannot collide.
+ * ------------------------------------------------------------------------- */
+
+/* --- limits ------------------------------------------------------------- */
+#define RADIO_FILE_NAME_MAX              24u
+#define RADIO_FILE_MAX_SIZE              16384u
+#define RADIO_FILE_CHUNK_SIZE            1024u
+#define RADIO_FILE_CHUNK_COUNT_MAX       (RADIO_FILE_MAX_SIZE / RADIO_FILE_CHUNK_SIZE)
+#define RADIO_FILE_REGISTRY_MAX_FILES    4u
+#define RADIO_GLOBAL_FILE_LIST_FILE      "global_file_list.txt"
+#define RADIO_GLOBAL_FILE_LIST_FILE_MAX_SIZE 4096u
+
+/* The storage-headroom rule: free space must exceed the file size by this
+ * percentage (10% -> a 10 KiB file needs 11 KiB free). */
+#define MESH_STORAGE_HEADROOM_PERCENT    10u
+
+/* True when `name` is a legal file-vault name: 1..RADIO_FILE_NAME_MAX
+ * characters, first one alphanumeric, the rest alphanumeric or one of
+ * . _ - (no path separators, no "..", nothing that could escape the
+ * storage root). The website validates with this before staging anything. */
+bool mesh_file_name_is_valid(const char *name);
+
+/* --- the uploader's pipeline (one call does everything) -------------------
+ *
+ * Validates the name and size, checks the 10% storage rule, stores the
+ * node's own copy (meshfile_<name>), then for every chunk: offers it to
+ * each neighbour in radio range (RADIO_CMD_REQUEST_FILE_CHUNK), collects
+ * the accept/decline verdicts, and sends the chunk to up to two accepting
+ * neighbours (RADIO_CMD_SEND_FILE_CHUNK, acknowledged fragment by
+ * fragment). Neighbours that declined - or nobody at all - leave the chunk
+ * held by this node. The signed registry entry is then appended to
+ * global_file_list.txt and announced to the mesh with the relay wave
+ * (RADIO_CMD_RELAY_NEW_FILE).
+ *
+ * `status` (if not NULL) receives a short human-readable outcome for the
+ * website to display. Returns true when the file is stored, registered and
+ * announced (a "partial" distribution still succeeds: the entry records
+ * who really accepted).
+ *
+ * private_rsa_exponent / rsa_modulus are this node's key pair: the entry
+ * signature is made with them, exactly like every other signed packet. */
+bool File_Upload_To_Mesh(uint32_t global_address,
+                         const char *name,
+                         const uint8_t *data,
+                         uint32_t length,
+                         e32_t *radio,
+                         ftp_client_t *ftp,
+                         mpz_t private_rsa_exponent,
+                         mpz_t rsa_modulus,
+                         char *status,
+                         size_t status_size);
+
+/* --- the owner removes its file -------------------------------------------
+ *
+ * Deletes the node's own copy, rewrites global_file_list.txt without the
+ * entry, and sends the removal wave (RADIO_CMD_RELAY_REMOVE_FILE, the same
+ * algorithm Relay_Node_Removal uses): every node deletes the entry and any
+ * chunks it stored for that name. Only the OWNER may remove a file; a
+ * non-owner request is refused here.
+ *
+ * Returns true when the local copy is gone and the wave was sent (a partial
+ * wave still counts as success, like the node-removal relay). */
+bool File_Delete_From_Mesh(uint32_t global_address,
+                           const char *name,
+                           e32_t *radio,
+                           ftp_client_t *ftp);
+
+/* --- the puller's pipeline ------------------------------------------------
+ *
+ * File_Registry_Info: look one file up in the list (signature verified
+ * against the owner's public key from the ledger) and hand back its size
+ * and SHA-256. The website download uses the size to walk the chunks and
+ * the hash to prove the assembled file is the real one.
+ *
+ * File_Find_Best_Holders: rank the chunk's holders by hop distance from
+ * this node (Find_Shortest_Global_Route over global_connections.txt - the
+ * SAME distance measure the rest of the mesh routes with), closest first,
+ * ties broken by the lowest address. This is the "ask the node 3 hops away,
+ * not the one 7 hops away" rule.
+ *
+ * File_Request_Part: get one chunk of a file. It checks this node's own
+ * copies first (a chunk it already accepted, or its whole file when it is
+ * the owner), then ranks the registry's holders with
+ * File_Find_Best_Holders and sends RADIO_CMD_REQUEST_FILE_PART to the
+ * closest ones (routed when the holder is not a direct neighbour), up to
+ * three of them, reassembling each answer with RADIO_CMD_SEND_FILE_CHUNK
+ * along the reverse route and checking the chunk CRC-32 on arrival.
+ * Returns the chunk bytes in `out`.
+ *
+ * The website download calls File_Request_Part in a loop: for each chunk,
+ * until one holder answers, then it verifies the whole file's SHA-256
+ * against the registry entry before storing/serving it. */
+bool File_Registry_Info(ftp_client_t *ftp,
+                        const char *name,
+                        uint32_t *file_size,
+                        uint8_t *sha256);
+
+bool File_Find_Best_Holders(uint32_t global_address,
+                            ftp_client_t *ftp,
+                            const char *name,
+                            uint16_t chunk_index,
+                            uint32_t *holders,
+                            uint8_t *holder_count);
+
+bool File_Request_Part(uint32_t global_address,
+                       const char *name,
+                       uint16_t chunk_index,
+                       uint8_t *out,
+                       uint32_t *length,
+                       e32_t *radio,
+                       ftp_client_t *ftp);
+
+/* --- the website's view ---------------------------------------------------
+ *
+ * File_List_Format: one line per VALID entry (invalid signatures are
+ * skipped - the list is only trustworthy entry by entry):
+ *     name|size|owner|chunks
+ * Core 1 calls this and publishes the result through site_stats; Core 0
+ * serves it to the browser without ever touching the storage itself.
+ *
+ * file_registry_exists: true when this node already keeps a
+ * global_file_list.txt (even an empty one). The boot sequence pulls the
+ * list from the oldest neighbour only when it is missing.
+ *
+ * file_registry_change_counter: bumped whenever this node's registry is
+ * changed by anything (boot pull, upload, removal, relay received). The
+ * site logic compares it against the value it last published and refreshes
+ * the page data only when it moved. */
+bool File_List_Format(ftp_client_t *ftp, char *out, size_t out_size);
+bool file_registry_exists(ftp_client_t *ftp);
+uint32_t file_registry_change_counter(void);
+
+/* --- boot-time list pull --------------------------------------------------
+ *
+ * Mirrors Request_Global_Connections exactly: a node that starts up with
+ * no global_file_list.txt asks its OLDEST neighbour (the one that joined
+ * first, so its registry is the most complete) for the file and reassembles
+ * it in CRC-protected fragments. An empty registry is a valid answer (one
+ * zero-length chunk), so a mesh with no files yet still completes the
+ * exchange. Failure is NOT fatal to the join: the list can always be
+ * refreshed later by relays or by hand.
+ *
+ * Respond_To_Request_Global_File_List is the other half: the neighbour that
+ * is asked streams its own copy out in the same chunks the connection-graph
+ * transfer uses. */
+bool Request_Global_File_List(uint32_t global_address,
+                              e32_t *radio,
+                              ftp_client_t *ftp);
+
+/* --- the six packet handlers (dispatch_packet calls these) ---------------- */
+
+/* RADIO_CMD_REQUEST_FILE_CHUNK: an offer arrived. Check the storage rule,
+ * answer accept/decline on the same command, and remember the offer so an
+ * incoming chunk can be filed under the right name/index. */
+bool Respond_To_Request_File_Chunk(uint32_t global_address,
+                                   e32_t *radio,
+                                   ftp_client_t *ftp,
+                                   const radio_packet_t *request);
+
+/* RADIO_CMD_SEND_FILE_CHUNK: chunk data arrived (either pushed by an
+ * uploader after an accepted offer, or - when no offer is pending - a
+ * stray fragment, which is dropped). Reassemble, verify the CRC, store. */
+bool Respond_To_Send_File_Chunk(uint32_t global_address,
+                                e32_t *radio,
+                                ftp_client_t *ftp,
+                                const radio_packet_t *request);
+
+/* RADIO_CMD_REQUEST_GLOBAL_FILE_LIST: the boot pull arrived. Stream this
+ * node's registry out in fragments. */
+bool Respond_To_Request_Global_File_List(uint32_t global_address,
+                                         e32_t *radio,
+                                         ftp_client_t *ftp,
+                                         const radio_packet_t *request);
+
+/* RADIO_CMD_REQUEST_FILE_PART: a pull arrived. Find the chunk (an accepted
+ * copy, or - when this node owns the file - a slice of its own whole copy)
+ * and answer with SEND_FILE_CHUNK along the reverse route. A chunk this
+ * node does not have is simply not answered: the requester falls back to
+ * the next-closest holder. */
+bool Respond_To_Request_File_Part(uint32_t global_address,
+                                  e32_t *radio,
+                                  ftp_client_t *ftp,
+                                  const radio_packet_t *request);
+
+/* RADIO_CMD_RELAY_NEW_FILE: an announcement arrived. Reassemble the entry,
+ * verify its signature, record it if genuine and new, then pass it on -
+ * the exact wave algorithm the other relay commands use. */
+bool Respond_To_Relay_New_File(uint32_t global_address,
+                               e32_t *radio,
+                               ftp_client_t *ftp,
+                               const radio_packet_t *request);
+
+/* RADIO_CMD_RELAY_REMOVE_FILE: a removal wave arrived. Delete the entry and
+ * any stored chunks for that name, then pass the news on. */
+bool Respond_To_Relay_Remove_File(uint32_t global_address,
+                                  e32_t *radio,
+                                  ftp_client_t *ftp,
+                                  const radio_packet_t *request);
+
 /* Step 1 of a DH exchange, run by the node that WANTS a secret with a
  * distant node: generate p and g^a mod p, sign it, and fragment it onto the
  * route. The private value is parked in dh_pending_* until the reply arrives. */

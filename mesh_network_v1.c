@@ -443,6 +443,21 @@ static bool packet_already_seen(const radio_packet_t *packet)
         packet->path_length > 1u)
         return false;
 
+    /* File-vault chunk fragments (a push to an accepting neighbour, or a
+     * pull answer crossing hops) share one sequence per chunk, and a lost
+     * ACK makes the sender resend the same fragment: the reassembler must
+     * see the retry to acknowledge it again. */
+    if (packet->command == RADIO_CMD_SEND_FILE_CHUNK &&
+        (packet->flags & RADIO_FLAG_FRAGMENT) != 0)
+        return false;
+
+    /* The file-announcement wave is acknowledged fragment by fragment
+     * exactly like a public post, so its retries must reach the handler
+     * too. */
+    if (packet->command == RADIO_CMD_RELAY_NEW_FILE &&
+        (packet->flags & RADIO_FLAG_FRAGMENT) != 0)
+        return false;
+
     uint32_t key = 2166136261u;
     key = (key ^ packet->source) * 16777619u;
     key = (key ^ (uint32_t)packet->sequence) * 16777619u;
@@ -1072,6 +1087,80 @@ static void dispatch_packet(const radio_packet_t *packet)
                                (unsigned)5000);
                 }
             }
+            break;
+
+        /* --- the file vault (0xB7..0xBC) ---------------------------------- */
+
+        case RADIO_CMD_REQUEST_FILE_CHUNK:
+            /* Offers and their verdicts are direct neighbour traffic, so
+             * there is nothing to courier and no route to be the end of. */
+            printf("[Core 1] File Chunk Offer Response\n");
+            Respond_To_Request_File_Chunk(node_global_address,
+                                          &radio,
+                                          &node_ftp,
+                                          packet);
+            break;
+
+        case RADIO_CMD_SEND_FILE_CHUNK:
+            if (!mesh_leg_is_ours(packet))
+            {
+                /* A chunk crossing hops toward a distant requester: it is
+                 * not ours to file, so it travels on unchanged. */
+                forward_mesh_fragment(packet);
+                break;
+            }
+
+            printf("[Core 1] File Chunk Response\n");
+            Respond_To_Send_File_Chunk(node_global_address,
+                                       &radio,
+                                       &node_ftp,
+                                       packet);
+            break;
+
+        case RADIO_CMD_REQUEST_GLOBAL_FILE_LIST:
+            /* The boot pull is answered by the oldest neighbour; the
+             * requester reassembles the chunks inside
+             * Request_Global_File_List itself. */
+            printf("[Core 1] Global File List Request Response\n");
+            Respond_To_Request_Global_File_List(node_global_address,
+                                                &radio,
+                                                &node_ftp,
+                                                packet);
+            break;
+
+        case RADIO_CMD_RELAY_NEW_FILE:
+            /* The announcement wave relays itself, exactly like a public
+             * post does: no courier forwarding here. */
+            printf("[Core 1] Relay New File Response\n");
+            Respond_To_Relay_New_File(node_global_address,
+                                      &radio,
+                                      &node_ftp,
+                                      packet);
+            break;
+
+        case RADIO_CMD_REQUEST_FILE_PART:
+            if (!mesh_leg_is_ours(packet))
+            {
+                /* A part request crossing hops toward the holder: courier
+                 * it on. */
+                forward_mesh_fragment(packet);
+                break;
+            }
+
+            printf("[Core 1] File Part Request Response\n");
+            Respond_To_Request_File_Part(node_global_address,
+                                         &radio,
+                                         &node_ftp,
+                                         packet);
+            break;
+
+        case RADIO_CMD_RELAY_REMOVE_FILE:
+            /* The removal wave relays itself like the other waves. */
+            printf("[Core 1] Relay Remove File Response\n");
+            Respond_To_Relay_Remove_File(node_global_address,
+                                         &radio,
+                                         &node_ftp,
+                                         packet);
             break;
 
         /* --- chunked file replies ---------------------------------- */
@@ -1942,6 +2031,334 @@ const char *site_action_node_test_status(void)
     }
 }
 
+/* --- Archive page: the state behind the file buttons -----------------------
+ *
+ * The file vault (radio.c) is driven from here the same way every other
+ * site action is: Core 0 only QUEUES, Core 1 carries the work out between
+ * packets. An upload arrives in base64 pieces (the HTTP request buffer is
+ * small), is staged here, and the assembled file is pushed into the mesh
+ * by File_Upload_To_Mesh. A download is pulled chunk by chunk with
+ * File_Request_Part, checked against the registry's SHA-256, kept in
+ * storage, and left in file_download_buffer for the site to serve.
+ *
+ * The two staging buffers are the biggest static allocations in the
+ * program: RADIO_FILE_MAX_SIZE each, because a file of that size has to
+ * be able to sit whole in RAM on its way in and on its way out. */
+
+static char pending_file_name[32];
+static uint32_t pending_file_size;
+static uint8_t pending_file_data[RADIO_FILE_MAX_SIZE];
+static uint32_t pending_file_data_length;
+static atomic_bool pending_file_upload_active;
+
+static uint8_t file_download_buffer[RADIO_FILE_MAX_SIZE];
+static uint32_t file_download_buffer_length;
+static char file_download_name[32];
+static atomic_bool pending_file_download_active;
+static atomic_bool pending_file_delete_active;
+static char pending_file_delete_name[32];
+
+enum
+{
+    FILE_TRANSFER_STATUS_IDLE = 0,
+    FILE_TRANSFER_STATUS_RECEIVING,
+    FILE_TRANSFER_STATUS_QUEUED,
+    FILE_TRANSFER_STATUS_RUNNING,
+    FILE_TRANSFER_STATUS_COMPLETE,
+    FILE_TRANSFER_STATUS_FAILED
+};
+
+static volatile uint8_t file_upload_status;
+static char file_upload_status_text[192];
+static volatile uint8_t file_download_status;
+static char file_download_status_text[192];
+
+/* The registry counter the website's file list was last published from;
+ * file_list_ever_published makes the first publish happen even when the
+ * registry is empty. */
+static uint32_t file_list_published_counter;
+static bool file_list_ever_published;
+
+/* Base64, decoded. The browser sends each piece as text; whitespace is
+ * skipped, and a piece that is not valid base64 is rejected outright so a
+ * corrupted upload never reaches the mesh. */
+static int base64_value(char character)
+{
+    if (character >= 'A' && character <= 'Z')
+        return character - 'A';
+    if (character >= 'a' && character <= 'z')
+        return character - 'a' + 26;
+    if (character >= '0' && character <= '9')
+        return character - '0' + 52;
+    if (character == '+')
+        return 62;
+    if (character == '/')
+        return 63;
+    return -1;
+}
+
+static int base64_decode(const char *text,
+                         size_t text_length,
+                         uint8_t *out,
+                         size_t out_size)
+{
+    uint32_t buffer = 0;
+    int buffer_bits = 0;
+    size_t out_length = 0;
+
+    if (text == NULL || out == NULL)
+        return -1;
+
+    for (size_t i = 0; i < text_length; ++i)
+    {
+        char character = text[i];
+
+        if (character == '\r' || character == '\n' ||
+            character == ' ' || character == '\t')
+            continue;
+
+        if (character == '=')
+        {
+            /* Padding: whatever bits are left over must be zero (the
+             * encoder pads with them), then the piece ends. */
+            if (buffer_bits > 6 ||
+                (buffer & ((1u << buffer_bits) - 1u)) != 0)
+                return -1;
+            break;
+        }
+
+        int value = base64_value(character);
+        if (value < 0)
+            return -1;
+
+        buffer = (buffer << 6) | (uint32_t)value;
+        buffer_bits += 6;
+
+        if (buffer_bits >= 8)
+        {
+            if (out_length >= out_size)
+                return -1;
+            buffer_bits -= 8;
+            out[out_length++] = (uint8_t)((buffer >> buffer_bits) & 0xFFu);
+            buffer &= (1u << buffer_bits) - 1u;
+        }
+    }
+
+    return (int)out_length;
+}
+
+/* Archive: the browser started an upload. Remember the name and the size
+ * it declared, clear the staging buffer, and open the receiving window. */
+bool site_action_file_upload_begin(const char *name, uint32_t size)
+{
+    if (name == NULL || !mesh_file_name_is_valid(name))
+        return false;
+
+    if (size == 0 || size > RADIO_FILE_MAX_SIZE)
+        return false;
+
+    /* One upload at a time: a second begin while one is queued or running
+     * is refused rather than overwriting it. */
+    if (file_upload_status == FILE_TRANSFER_STATUS_QUEUED ||
+        file_upload_status == FILE_TRANSFER_STATUS_RUNNING)
+        return false;
+
+    size_t length = strlen(name);
+    if (length >= sizeof(pending_file_name))
+        return false;
+
+    memcpy(pending_file_name, name, length + 1);
+    pending_file_size = size;
+    pending_file_data_length = 0;
+    file_upload_status = FILE_TRANSFER_STATUS_RECEIVING;
+
+    printf("[SITE] File upload staging opened for \"%s\" (%u bytes declared)\n",
+           pending_file_name,
+           (unsigned)size);
+
+    return true;
+}
+
+/* Archive: one piece of the file, as base64 text. The piece is appended
+ * to the staging buffer; anything that does not fit, or is not valid
+ * base64, is refused. */
+bool site_action_file_upload_data(const char *name, const char *data)
+{
+    if (name == NULL || data == NULL)
+        return false;
+
+    if (file_upload_status != FILE_TRANSFER_STATUS_RECEIVING)
+        return false;
+
+    if (strcmp(name, pending_file_name) != 0)
+        return false;
+
+    uint32_t room = RADIO_FILE_MAX_SIZE - pending_file_data_length;
+
+    /* A piece decodes to at most three quarters of its text length; the
+     * decoder refuses anything that would not fit whole. */
+    if (room == 0)
+        return false;
+
+    int decoded = base64_decode(data,
+                                strlen(data),
+                                &pending_file_data[pending_file_data_length],
+                                room);
+    if (decoded < 0)
+        return false;
+
+    pending_file_data_length += (uint32_t)decoded;
+
+    if (pending_file_data_length > pending_file_size)
+    {
+        /* More data than the file declared: the upload is corrupt. */
+        file_upload_status = FILE_TRANSFER_STATUS_FAILED;
+        snprintf(file_upload_status_text,
+                 sizeof(file_upload_status_text),
+                 "failed: the file grew past its declared size");
+        pending_file_data_length = 0;
+        return false;
+    }
+
+    return true;
+}
+
+/* Archive: the browser sent every piece. Check the file is whole and
+ * queue it for Core 1 to push into the mesh. */
+bool site_action_file_upload_finish(const char *name)
+{
+    if (name == NULL || strcmp(name, pending_file_name) != 0)
+        return false;
+
+    if (file_upload_status != FILE_TRANSFER_STATUS_RECEIVING)
+        return false;
+
+    if (pending_file_data_length == 0 ||
+        pending_file_data_length != pending_file_size)
+    {
+        file_upload_status = FILE_TRANSFER_STATUS_FAILED;
+        snprintf(file_upload_status_text,
+                 sizeof(file_upload_status_text),
+                 "failed: the file is incomplete (%u of %u bytes)",
+                 (unsigned)pending_file_data_length,
+                 (unsigned)pending_file_size);
+        return false;
+    }
+
+    if (atomic_load(&pending_file_upload_active))
+        return false;
+
+    file_upload_status = FILE_TRANSFER_STATUS_QUEUED;
+    atomic_store(&pending_file_upload_active, true);
+
+    printf("[SITE] File upload queued for \"%s\" (%u bytes)\n",
+           pending_file_name,
+           (unsigned)pending_file_data_length);
+
+    return true;
+}
+
+const char *site_action_file_upload_status(void)
+{
+    switch (file_upload_status)
+    {
+        case FILE_TRANSFER_STATUS_RECEIVING:
+            return "receiving";
+        case FILE_TRANSFER_STATUS_QUEUED:
+            return "queued";
+        case FILE_TRANSFER_STATUS_RUNNING:
+            return "running";
+        case FILE_TRANSFER_STATUS_COMPLETE:
+        case FILE_TRANSFER_STATUS_FAILED:
+            return file_upload_status_text;
+        default:
+            return "idle";
+    }
+}
+
+/* Archive: the browser asked for a file from the mesh. Core 1 pulls it
+ * chunk by chunk, checks its SHA-256 against the registry entry, keeps a
+ * copy in storage, and leaves the bytes here for the site to serve. */
+bool site_action_file_download_start(const char *name)
+{
+    if (name == NULL || !mesh_file_name_is_valid(name))
+        return false;
+
+    if (atomic_load(&pending_file_download_active) ||
+        file_download_status == FILE_TRANSFER_STATUS_RUNNING)
+        return false;
+
+    size_t length = strlen(name);
+    if (length >= sizeof(file_download_name))
+        return false;
+
+    memcpy(file_download_name, name, length + 1);
+    file_download_status = FILE_TRANSFER_STATUS_QUEUED;
+    atomic_store(&pending_file_download_active, true);
+
+    printf("[SITE] File download queued for \"%s\"\n", file_download_name);
+
+    return true;
+}
+
+const char *site_action_file_download_status(void)
+{
+    switch (file_download_status)
+    {
+        case FILE_TRANSFER_STATUS_QUEUED:
+            return "queued";
+        case FILE_TRANSFER_STATUS_RUNNING:
+            return "running";
+        case FILE_TRANSFER_STATUS_COMPLETE:
+        case FILE_TRANSFER_STATUS_FAILED:
+            return file_download_status_text;
+        default:
+            return "idle";
+    }
+}
+
+/* Archive: the bytes of a completed download, for the site to serve. The
+ * name must match the download that completed, or there is nothing to
+ * serve. While a download is queued or running there is nothing yet -
+ * the page polls the status first and only asks for bytes once the
+ * download is complete. */
+const uint8_t *site_action_file_download_data(const char *name,
+                                              uint32_t *length)
+{
+    if (name == NULL || length == NULL)
+        return NULL;
+
+    if (file_download_status != FILE_TRANSFER_STATUS_COMPLETE ||
+        file_download_buffer_length == 0 ||
+        strcmp(name, file_download_name) != 0)
+        return NULL;
+
+    *length = file_download_buffer_length;
+    return file_download_buffer;
+}
+
+/* Archive: remove a file from the mesh. Core 1 deletes the registry entry
+ * and every chunk copy and sends the removal wave. */
+bool site_action_file_delete(const char *name)
+{
+    if (name == NULL || !mesh_file_name_is_valid(name))
+        return false;
+
+    if (atomic_load(&pending_file_delete_active))
+        return false;
+
+    size_t length = strlen(name);
+    if (length >= sizeof(pending_file_delete_name))
+        return false;
+
+    memcpy(pending_file_delete_name, name, length + 1);
+    atomic_store(&pending_file_delete_active, true);
+
+    printf("[SITE] File removal queued for \"%s\"\n", pending_file_delete_name);
+
+    return true;
+}
+
 /* "Refresh" and the folder switches re-read the node's own copy of a text
  * file and show what is in it, so the page and the node are known to be
  * looking at the same list. */
@@ -2683,11 +3100,166 @@ static void run_node_reset(void)
                              &node_ftp))
         printf("[SITE] Our public key was not published\n");
 
+    /* The file registry: a node that has lost its copy asks the oldest
+     * neighbour for one, the same exchange the join sequence uses. */
+    if (!file_registry_exists(&node_ftp))
+    {
+        printf("[SITE] No file registry after the reset\n");
+        (void)Request_Global_File_List(node_global_address,
+                                       &radio,
+                                       &node_ftp);
+    }
+
     network_lock_exit();
 
     printf("[SITE] Node reset done, still %08lX with radio address %u\n",
            (unsigned long)node_global_address,
            (unsigned)node_local_address);
+}
+
+/* --- the file vault runners ------------------------------------------------
+ * Core 1 carries the queued file work out here, under the network lock,
+ * exactly like every other runner above. */
+
+/* Archive: push the staged upload into the mesh. */
+static void run_file_upload(void)
+{
+    file_upload_status = FILE_TRANSFER_STATUS_RUNNING;
+    snprintf(file_upload_status_text,
+             sizeof(file_upload_status_text),
+             "running");
+
+    network_lock_enter();
+
+    bool uploaded = File_Upload_To_Mesh(node_global_address,
+                                        pending_file_name,
+                                        pending_file_data,
+                                        pending_file_data_length,
+                                        &radio,
+                                        &node_ftp,
+                                        rsa_private_exponent,
+                                        rsa_public_modulus,
+                                        file_upload_status_text,
+                                        sizeof(file_upload_status_text));
+
+    network_lock_exit();
+
+    file_upload_status = uploaded ? FILE_TRANSFER_STATUS_COMPLETE
+                                  : FILE_TRANSFER_STATUS_FAILED;
+
+    printf("[SITE] File upload %s\n", uploaded ? "complete" : "failed");
+}
+
+/* Archive: carry out a queued removal. */
+static void run_file_delete(void)
+{
+    network_lock_enter();
+
+    bool removed = File_Delete_From_Mesh(node_global_address,
+                                         pending_file_delete_name,
+                                         &radio,
+                                         &node_ftp);
+
+    network_lock_exit();
+
+    printf("[SITE] File removal of \"%s\" %s\n",
+           pending_file_delete_name,
+           removed ? "carried out" : "refused or only partially sent");
+}
+
+/* Archive: pull a file from the mesh into the serving buffer. */
+static void run_file_download(void)
+{
+    bool known = false;
+    uint32_t file_size = 0;
+    uint8_t file_digest[32];
+    bool complete = false;
+
+    file_download_status = FILE_TRANSFER_STATUS_RUNNING;
+    snprintf(file_download_status_text,
+             sizeof(file_download_status_text),
+             "running");
+
+    network_lock_enter();
+
+    known = File_Registry_Info(&node_ftp,
+                               file_download_name,
+                               &file_size,
+                               file_digest);
+
+    if (known && file_size > 0 && file_size <= RADIO_FILE_MAX_SIZE)
+    {
+        uint8_t chunk_count = (uint8_t)((file_size +
+                                         RADIO_FILE_CHUNK_SIZE - 1u) /
+                                        RADIO_FILE_CHUNK_SIZE);
+
+        for (uint8_t index = 0; index < chunk_count && !complete; ++index)
+        {
+            uint32_t offset = (uint32_t)index * RADIO_FILE_CHUNK_SIZE;
+            uint32_t expected = file_size - offset;
+            if (expected > RADIO_FILE_CHUNK_SIZE)
+                expected = RADIO_FILE_CHUNK_SIZE;
+
+            uint32_t chunk_length = 0;
+
+            bool got = File_Request_Part(node_global_address,
+                                         file_download_name,
+                                         index,
+                                         &file_download_buffer[offset],
+                                         &chunk_length,
+                                         &radio,
+                                         &node_ftp);
+
+            complete = got && chunk_length == expected;
+        }
+
+        /* The whole file must match the registry's SHA-256 before it is
+         * served: a holder that slipped bad bytes through cannot make
+         * this node pass them on. */
+        if (complete)
+        {
+            uint8_t digest[32];
+            sha256_hash(file_download_buffer, file_size, digest);
+            complete = (memcmp(digest, file_digest, sizeof(digest)) == 0);
+        }
+    }
+
+    if (complete)
+    {
+        file_download_buffer_length = file_size;
+
+        /* Keep a copy in storage: File_Request_Part serves this node's
+         * own copy first, so the next pull of this file - by this node or
+         * by a neighbour asking us - is cheaper. A storage that is full
+         * simply refuses the copy, which is not an error. */
+        char own_name[9u + RADIO_FILE_NAME_MAX + 1u];
+        snprintf(own_name, sizeof(own_name), "meshfile_%s", file_download_name);
+        (void)ftp_upload(&node_ftp, own_name, file_download_buffer, file_size);
+    }
+
+    network_lock_exit();
+
+    if (complete)
+    {
+        file_download_status = FILE_TRANSFER_STATUS_COMPLETE;
+        snprintf(file_download_status_text,
+                 sizeof(file_download_status_text),
+                 "complete (%u bytes)",
+                 (unsigned)file_size);
+        printf("[SITE] File \"%s\" downloaded from the mesh (%u bytes)\n",
+               file_download_name,
+               (unsigned)file_size);
+    }
+    else
+    {
+        file_download_status = FILE_TRANSFER_STATUS_FAILED;
+        snprintf(file_download_status_text,
+                 sizeof(file_download_status_text),
+                 known ? "failed: a chunk was missing or the file did not "
+                        "verify"
+                       : "failed: the file is not in the registry");
+        printf("[SITE] File download of \"%s\" failed\n", file_download_name);
+    }
 }
 
 /* --------------------------------------------------------------------------
@@ -2828,6 +3400,49 @@ static void service_pending_site_actions(void)
     {
         run_bewitch_command();
         atomic_store(&pending_bewitch_command_active, false);
+    }
+
+    if (atomic_load(&pending_file_upload_active))
+    {
+        run_file_upload();
+        atomic_store(&pending_file_upload_active, false);
+    }
+
+    if (atomic_load(&pending_file_delete_active))
+    {
+        run_file_delete();
+        atomic_store(&pending_file_delete_active, false);
+    }
+
+    if (atomic_load(&pending_file_download_active))
+    {
+        run_file_download();
+        atomic_store(&pending_file_download_active, false);
+    }
+
+    /* The Archive page shows the file registry; republish it whenever the
+     * registry has changed since the last publish (an upload, a removal,
+     * or a relayed announcement landed). One FTP read, no radio work. */
+    uint32_t registry_counter = file_registry_change_counter();
+    if (!file_list_ever_published ||
+        registry_counter != file_list_published_counter)
+    {
+        char file_list_text[SITE_STATS_TEXT_MAX];
+
+        network_lock_enter();
+        bool formatted = File_List_Format(&node_ftp,
+                                          file_list_text,
+                                          sizeof(file_list_text));
+        network_lock_exit();
+
+        if (formatted)
+        {
+            file_list_published_counter = registry_counter;
+            file_list_ever_published = true;
+            site_stats_set_text("file_list",
+                                (const uint8_t *)file_list_text,
+                                strlen(file_list_text));
+        }
     }
 
     if (atomic_load(&pending_keys_active))
@@ -3104,6 +3719,21 @@ void second_core_code(void)
                 printf("[NODE] Could not announce the local address to every neighbor.\n");
         }
     }
+
+    /* The file registry: a node that has no copy yet asks its oldest
+     * neighbour for one, the same exchange the connection graph uses.
+     * Failure is not fatal - relays and the next refresh keep it current.
+     * A brand-new node reaches here right after its join sequence, so
+     * this one pull covers both kinds of node. */
+    network_lock_enter();
+    if (!file_registry_exists(&node_ftp))
+    {
+        printf("[CORE 1] Request Global File List.\n");
+        (void)Request_Global_File_List(node_global_address,
+                                       &radio,
+                                       &node_ftp);
+    }
+    network_lock_exit();
 
     /* The pages need something to show before the first browser arrives, so
      * the snapshot is taken once here, right after the node is known to the

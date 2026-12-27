@@ -930,3 +930,93 @@ void ftp_disconnect(ftp_client_t *ftp)
     ftp_session_authenticated = false;
 #endif
 }
+
+/* --- deletion and free-space queries (the file vault's two needs) -------- */
+
+bool ftp_delete(ftp_client_t *ftp, const char *remote_file)
+{
+#if !USING_FTP_SERVER
+    (void)ftp;
+
+    char path[256];
+    if (remote_file == NULL || remote_file[0] == '\0' ||
+        !sd_make_path(remote_file, path, sizeof(path)) ||
+        !sd_storage_initialize())
+        return false;
+
+    FRESULT result = f_unlink(path);
+    if (result != FR_OK)
+    {
+        printf("[SD] Could not delete %s (FatFs error %d)\n",
+               path,
+               (int)result);
+        return false;
+    }
+    return true;
+#else
+    char buf[256];
+
+    if (ftp == NULL || remote_file == NULL || remote_file[0] == '\0')
+        return false;
+
+    /* A stale control session is restarted first, exactly like the other
+     * commands: DELE must not consume a late RETR reply as its answer. */
+    if (!ftp_session_authenticated && !ftp_restart_session(ftp))
+        return false;
+
+    snprintf(buf, sizeof(buf), "DELE %s", remote_file);
+    if (!ftp_send_cmd(FTP_CTRL_SOCKET, buf))
+        return false;
+
+    int code = ftp_read_reply(FTP_CTRL_SOCKET, buf, sizeof(buf), ftp->debug);
+
+    /* 250 = deleted, 251 = some servers report "deleted on behalf of
+     * another user". 550 = not there, which the caller treats as "nothing
+     * to delete" and ignores. */
+    if (code != 250 && code != 251)
+    {
+        if (ftp->debug)
+            printf("[FTP] DELE %s refused (reply code %d)\n",
+                   remote_file,
+                   code);
+        return false;
+    }
+    return true;
+#endif
+}
+
+bool mesh_storage_get_free(ftp_client_t *ftp, uint32_t *free_bytes)
+{
+#if !USING_FTP_SERVER
+    (void)ftp;
+
+    if (free_bytes == NULL || !sd_storage_initialize())
+        return false;
+
+    FATFS *fs;
+    DWORD free_clusters;
+
+    FRESULT result = f_getfree("0:", &free_clusters, &fs);
+    if (result != FR_OK || fs == NULL)
+    {
+        printf("[SD] Could not query free space (FatFs error %d)\n",
+               (int)result);
+        return false;
+    }
+
+    /* This build configures FatFs with FF_MIN_SS == FF_MAX_SS == 512, so a
+     * cluster is always csize * 512 bytes. */
+    *free_bytes = free_clusters * (uint32_t)fs->csize * 512u;
+    return true;
+#else
+    (void)ftp;
+
+    if (free_bytes == NULL)
+        return false;
+
+    /* The server's free space cannot be queried with this client; the
+     * documented budget stands in for it (see ftp_client.h). */
+    *free_bytes = MESH_STORAGE_FTP_BUDGET_BYTES;
+    return true;
+#endif
+}

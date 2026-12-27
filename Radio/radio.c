@@ -327,6 +327,19 @@ static bool radio_message_ack_next_hop_valid;
 static uint16_t vp_access_ack_next_hop_local_address;
 static uint32_t vp_access_ack_previous_hop;
 static bool vp_access_ack_next_hop_valid;
+/* The file vault's chunk fragments (RADIO_CMD_SEND_FILE_CHUNK) get their
+ * own ACK next-hop memory for the same reason: a chunk pushing through to
+ * a neighbour and a chunk answering a remote pull may be in flight at the
+ * same time, and each ACK must remember its own previous hop. */
+static uint16_t file_chunk_ack_next_hop_local_address;
+static uint32_t file_chunk_ack_previous_hop;
+static bool file_chunk_ack_next_hop_valid;
+/* The new-file announcement wave (RADIO_CMD_RELAY_NEW_FILE) is fragmented
+ * and acknowledged like a public post, but it must not share the post's
+ * previous-hop memory with it. */
+static uint16_t file_relay_ack_next_hop_local_address;
+static uint32_t file_relay_ack_previous_hop;
+static bool file_relay_ack_next_hop_valid;
 static uint8_t dh_pending_private[RADIO_DH_PRIVATE_SIZE];
 static uint8_t dh_pending_modulus[RADIO_DH_FIELD_SIZE];
 static uint32_t dh_pending_source;
@@ -1941,6 +1954,8 @@ static bool radio_send_fragment_ack(uint32_t global_address,
     bool *next_hop_valid = NULL;
     bool message_fragment = false;
     bool vp_fragment = false;
+    bool file_fragment = false;
+    bool file_relay_fragment = false;
     if (fragment->command == RADIO_CMD_SEND_ENCRYPTION_REQUEST)
     {
         next_hop_local_address = &dh_request_ack_next_hop_local_address;
@@ -1974,6 +1989,23 @@ static bool radio_send_fragment_ack(uint32_t global_address,
         next_hop_valid = &vp_access_ack_next_hop_valid;
         vp_fragment = true;
     }
+    else if (fragment->command == RADIO_CMD_SEND_FILE_CHUNK)
+    {
+        /* File-vault chunk fragments (a push to an accepting neighbour, or
+         * a pull answer crossing hops) keep their own previous-hop memory
+         * as well. */
+        next_hop_local_address = &file_chunk_ack_next_hop_local_address;
+        next_hop_valid = &file_chunk_ack_next_hop_valid;
+        file_fragment = true;
+    }
+    else if (fragment->command == RADIO_CMD_RELAY_NEW_FILE)
+    {
+        /* The file-announcement wave is acknowledged fragment by fragment
+         * exactly like a public post, with its own remembered route. */
+        next_hop_local_address = &file_relay_ack_next_hop_local_address;
+        next_hop_valid = &file_relay_ack_next_hop_valid;
+        file_relay_fragment = true;
+    }
     else
     {
         return false;
@@ -1987,6 +2019,16 @@ static bool radio_send_fragment_ack(uint32_t global_address,
     if (vp_fragment &&
         *next_hop_valid &&
         vp_access_ack_previous_hop != reverse_path[1])
+        *next_hop_valid = false;
+
+    if (file_fragment &&
+        *next_hop_valid &&
+        file_chunk_ack_previous_hop != reverse_path[1])
+        *next_hop_valid = false;
+
+    if (file_relay_fragment &&
+        *next_hop_valid &&
+        file_relay_ack_previous_hop != reverse_path[1])
         *next_hop_valid = false;
 
     if (!*next_hop_valid &&
@@ -2003,6 +2045,10 @@ static bool radio_send_fragment_ack(uint32_t global_address,
         radio_message_ack_previous_hop = reverse_path[1];
     if (vp_fragment)
         vp_access_ack_previous_hop = reverse_path[1];
+    if (file_fragment)
+        file_chunk_ack_previous_hop = reverse_path[1];
+    if (file_relay_fragment)
+        file_relay_ack_previous_hop = reverse_path[1];
 
     uint8_t ack_data[RADIO_DH_FRAGMENT_ACK_SIZE];
     radio_write_u16_be(ack_data, offset);
@@ -6024,6 +6070,56 @@ bool Handle_Radio_Packet(uint32_t global_address,
                                              packet);
     }
 
+    /* --- the file vault (0xB7..0xBC) ---------------------------------------- */
+
+    if (packet->command == RADIO_CMD_REQUEST_FILE_CHUNK)
+    {
+        return Respond_To_Request_File_Chunk(global_address,
+                                             radio,
+                                             ftp,
+                                             packet);
+    }
+
+    if (packet->command == RADIO_CMD_SEND_FILE_CHUNK)
+    {
+        return Respond_To_Send_File_Chunk(global_address,
+                                          radio,
+                                          ftp,
+                                          packet);
+    }
+
+    if (packet->command == RADIO_CMD_REQUEST_GLOBAL_FILE_LIST)
+    {
+        return Respond_To_Request_Global_File_List(global_address,
+                                                   radio,
+                                                   ftp,
+                                                   packet);
+    }
+
+    if (packet->command == RADIO_CMD_RELAY_NEW_FILE)
+    {
+        return Respond_To_Relay_New_File(global_address,
+                                         radio,
+                                         ftp,
+                                         packet);
+    }
+
+    if (packet->command == RADIO_CMD_REQUEST_FILE_PART)
+    {
+        return Respond_To_Request_File_Part(global_address,
+                                            radio,
+                                            ftp,
+                                            packet);
+    }
+
+    if (packet->command == RADIO_CMD_RELAY_REMOVE_FILE)
+    {
+        return Respond_To_Relay_Remove_File(global_address,
+                                            radio,
+                                            ftp,
+                                            packet);
+    }
+
     return false;
 }
 
@@ -9465,4 +9561,3172 @@ bool Respond_To_Virtual_Port_Data(uint32_t global_address,
                                         radio,
                                         ftp,
                                         request);
+}
+
+/* ==========================================================================
+ * THE FILE VAULT - files split into chunks, spread over the mesh, and a
+ * signed registry of who holds what.
+ *
+ * The six commands this section implements (0xB7..0xBC) are documented in
+ * radio_packet_protocol.h; the public API is in radio.h. The shape of the
+ * whole feature:
+ *
+ *   UPLOAD  The uploader cuts the file into RADIO_FILE_CHUNK_SIZE-byte
+ *           chunks. For every chunk it asks each neighbour in radio range
+ *           "can you take this chunk?" (RADIO_CMD_REQUEST_FILE_CHUNK); the
+ *           neighbour answers accept/decline on the same command after
+ *           checking the storage-headroom rule. The uploader then pushes
+ *           the chunk to up to two accepting neighbours with
+ *           RADIO_CMD_SEND_FILE_CHUNK - acknowledged fragment by fragment,
+ *           exactly like the connection-list and message transfers. Chunks
+ *           nobody accepted stay with the uploader. The signed registry
+ *           entry is appended and announced with the relay wave.
+ *
+ *   PULL    A node wanting a file reads its registry, ranks the holders of
+ *           each chunk by hop distance (Find_Shortest_Global_Route - the
+ *           same measure every route in the mesh uses), and asks the
+ *           closest one (RADIO_CMD_REQUEST_FILE_PART, routed when the
+ *           holder is not a neighbour). The holder answers with
+ *           RADIO_CMD_SEND_FILE_CHUNK along the reverse route. Every chunk
+ *           is CRC-32 checked on arrival, and the assembled file is
+ *           checked against the registry's SHA-256 before it is stored or
+ *           served - so a malicious holder cannot slip bad data through.
+ *
+ *   WAVES   RELAY_NEW_FILE and RELAY_REMOVE_FILE use the exact relay
+ *           algorithm of the other relay commands: send to every
+ *           neighbour, each recipient acts and passes the news on, and a
+ *           (source, sequence) seen-cache stops the wave from echoing.
+ *
+ *   BOOT    A node that starts without a registry asks its OLDEST
+ *           neighbour for global_file_list.txt (the same exchange the
+ *           connection graph uses) and keeps the answer.
+ *
+ * SECURITY (this is the part the security audit cares about): every entry
+ * in the registry carries an RSA-SHA256 signature by the OWNER's private
+ * key over everything but the signature, and no entry is ever trusted -
+ * listed, pulled, relayed to - before that signature is verified against
+ * the owner's public key from the ledger. A node that lies about holding
+ * chunks, or tampers with the list, fails its own signature check. Chunk
+ * data carries a CRC-32 per transfer and the whole file a SHA-256 from the
+ * registry. And nothing in this section ever writes key material anywhere:
+ * signatures and public moduli only (Security_Audit findings 02/11 stay
+ * fixed).
+ * ========================================================================== */
+
+/* --- wire constants -------------------------------------------------------
+ * Chunk fragments (RADIO_CMD_SEND_FILE_CHUNK) carry
+ *   [transfer_id:u16][chunk_total:u16][offset:u16][chunk_crc32:u32][data]
+ * - 10 bytes of header, and on a one-hop route 26 bytes of data, which is
+ * the same 36-byte payload envelope every other transfer here uses.
+ * The registry transfer reuses the connection graph's 8-byte envelope. */
+#define RADIO_FILE_CHUNK_HEADER_SIZE      10u
+#define RADIO_FILE_CHUNK_MAX_DATA_SIZE    \
+    (RADIO_E32_MAX_FIXED_FRAME_SIZE - RADIO_E32_FIXED_FRAME_PREFIX_SIZE - \
+     RADIO_PACKET_FIXED_HEADER_SIZE - \
+     (2u * RADIO_WIRE_ADDRESS_SIZE) - \
+     RADIO_PACKET_CRC_SIZE - \
+     RADIO_FILE_CHUNK_HEADER_SIZE)
+#define RADIO_FILE_LIST_CHUNK_HEADER_SIZE 8u
+#define RADIO_FILE_LIST_CHUNK_DATA_SIZE   28u
+
+/* Verdict bytes carried by the answer to a chunk offer. */
+#define RADIO_FILE_CHUNK_VERDICT_ACCEPT   1u
+#define RADIO_FILE_CHUNK_VERDICT_DECLINE  0u
+
+/* The transfer_id a pull answer uses: 0xFFFF never names an offer, so a
+ * receiver can tell "this chunk answers my request" from "this chunk was
+ * pushed after an offer". */
+#define RADIO_FILE_TRANSFER_ID_PULL       0xFFFFu
+
+#define RADIO_FILE_CHUNK_ACK_TIMEOUT_MS   4000u
+#define RADIO_FILE_CHUNK_RETRIES          3u
+#define RADIO_FILE_CHUNK_OFFER_TIMEOUT_MS 5000u
+#define RADIO_FILE_OFFER_EXPIRY_MS        120000u
+#define RADIO_FILE_PART_ATTEMPT_TIMEOUT_MS 20000u
+#define RADIO_FILE_PART_RESENDS           2u
+#define RADIO_FILE_HOLDER_TRY_MAX         3u
+#define RADIO_FILE_HOLDERS_OFFERED_MAX    2u
+#define RADIO_FILE_LIST_RESPONSE_TIMEOUT_MS 120000u
+#define RADIO_FILE_OFFER_SLOTS            8u
+#define RADIO_FILE_RELAY_CACHE_SIZE       32u
+#define RADIO_FILE_REMOVAL_CACHE_SIZE     32u
+
+/* The storage names this section creates:
+ *   meshfile_<name>           "meshfile_" is 9 characters + name + NUL
+ *   meshchunk_<8 hex>_<idx>   "meshchunk_" is 10, the token 8, the index
+ *                             at most 2 digits (RADIO_FILE_CHUNK_COUNT_MAX
+ *                             is 16), plus the separating "_" and NUL. */
+#define RADIO_FILE_OWN_NAME_MAX   (9u + RADIO_FILE_NAME_MAX + 1u)
+#define RADIO_FILE_CHUNK_NAME_MAX 24u
+_Static_assert(RADIO_FILE_CHUNK_NAME_MAX >= 10u + 8u + 1u + 2u + 1u,
+               "chunk storage names must not be truncated");
+
+/* Every new payload must fit the 55-byte radio frame budget, checked at
+ * compile time the same way the existing transfers are. */
+_Static_assert(RADIO_FILE_CHUNK_MAX_DATA_SIZE == 26u,
+               "File chunk fragments must fit a one-hop radio frame");
+_Static_assert(RADIO_FILE_LIST_CHUNK_DATA_SIZE == 28u,
+               "File-list chunks must fit a one-hop radio frame");
+_Static_assert(RADIO_PACKET_FIXED_HEADER_SIZE +
+                   (2u * RADIO_WIRE_ADDRESS_SIZE) +
+                   RADIO_PACKET_CRC_SIZE +
+                   (7u + RADIO_FILE_NAME_MAX) <= 55u,
+               "Chunk offers must fit a 55-byte radio frame");
+_Static_assert(RADIO_PACKET_FIXED_HEADER_SIZE +
+                   (2u * RADIO_WIRE_ADDRESS_SIZE) +
+                   RADIO_PACKET_CRC_SIZE +
+                   (1u + RADIO_FILE_NAME_MAX + 2u) <= 55u,
+               "File-part requests must fit a 55-byte radio frame");
+_Static_assert(RADIO_PACKET_FIXED_HEADER_SIZE +
+                   (2u * RADIO_WIRE_ADDRESS_SIZE) +
+                   RADIO_PACKET_CRC_SIZE +
+                   (1u + RADIO_FILE_NAME_MAX + 4u) <= 55u,
+               "File-removal announcements must fit a 55-byte radio frame");
+/* The worst-case registry entry (longest name, biggest size, all 16 chunks
+ * with two holders each, full SHA-256 and signature) must fit the message
+ * relay ceiling, because the announcement wave reuses radio_send_
+ * fragmented_message and its 1024-byte buffer. */
+#define RADIO_FILE_ENTRY_WORST_CASE           \
+    (RADIO_FILE_NAME_MAX + 1u + 5u + 1u + 64u + 1u + 8u + 1u + \
+     (RADIO_FILE_CHUNK_COUNT_MAX * \
+      (2u + 1u + (2u * 8u + 1u)) + \
+      (RADIO_FILE_CHUNK_COUNT_MAX - 1u)) + 1u + \
+     (2u * RADIO_DH_SIGNATURE_SIZE))
+_Static_assert(RADIO_FILE_ENTRY_WORST_CASE <= RADIO_MESSAGE_MAX,
+               "Registry entries must fit the relay message ceiling");
+
+/* --- state ----------------------------------------------------------------
+ * Everything here is static for the same reason the rest of radio.c is:
+ * Core 1 runs on a small stack, and only one file operation happens at a
+ * time (the site serialises the actions, and the radio handlers run one
+ * packet at a time). */
+
+/* This node's copy of global_file_list.txt, exactly like the connection
+ * graph's copy above. */
+static char global_file_list_text[RADIO_GLOBAL_FILE_LIST_FILE_MAX_SIZE + 1u];
+static size_t global_file_list_text_length;
+static bool global_file_list_text_overflow;
+
+/* Bumped whenever the registry changes; the website compares it against
+ * the value it last published (see file_registry_change_counter). */
+static uint32_t file_registry_changes;
+
+/* Offers this node accepted and is waiting for the chunk data of
+ * (source, transfer_id). One uploader offers chunk by chunk, so one slot
+ * per in-flight offer is plenty. */
+typedef struct
+{
+    bool active;
+    uint32_t source;
+    uint16_t transfer_id;
+    char name[RADIO_FILE_NAME_MAX + 1u];
+    uint16_t chunk_index;
+    uint16_t chunk_size;
+    absolute_time_t expires_at;
+} file_chunk_offer_t;
+
+static file_chunk_offer_t file_chunk_offers[RADIO_FILE_OFFER_SLOTS];
+
+/* Reassembly of a chunk PUSHED to this node after an accepted offer. */
+static struct
+{
+    uint32_t source;
+    uint16_t transfer_id;
+    uint16_t chunk_index;
+    uint16_t total;
+    uint32_t crc;
+    uint32_t received;
+    uint8_t data[RADIO_FILE_CHUNK_SIZE];
+} file_chunk_upload_reassembly;
+
+/* Reassembly of a chunk PULLED from a holder (used by
+ * file_request_part_from's own receive loop). */
+static struct
+{
+    uint32_t holder;
+    uint16_t total;
+    uint32_t crc;
+    uint32_t received;
+    uint8_t data[RADIO_FILE_CHUNK_SIZE];
+} file_chunk_pull_reassembly;
+
+/* Scratch buffers: the chunk being served, the owner's whole file (for
+ * slicing out one chunk), one fragment under construction, and the
+ * registry entry being built. */
+static uint8_t file_chunk_scratch[RADIO_FILE_CHUNK_SIZE];
+static size_t file_chunk_scratch_length;
+static uint8_t file_whole_file_scratch[RADIO_FILE_MAX_SIZE];
+static size_t file_whole_file_scratch_length;
+static uint8_t file_chunk_fragment_scratch[RADIO_FILE_CHUNK_HEADER_SIZE +
+                                           RADIO_FILE_CHUNK_MAX_DATA_SIZE];
+static char file_entry_scratch[RADIO_MESSAGE_MAX];
+
+/* Reassembly of a RELAY_NEW_FILE announcement (one entry per wave, keyed
+ * by (source, sequence) exactly like the public-message reassembly). */
+static struct
+{
+    bool active;
+    bool complete;
+    uint32_t source;
+    uint16_t sequence;
+    uint32_t total;
+    uint32_t received;
+    uint8_t data[RADIO_MESSAGE_MAX + 1u];
+    uint16_t last_fragment_offset;
+    uint16_t last_fragment_length;
+    bool last_fragment_valid;
+} file_relay_reassembly;
+
+/* The two waves' seen-caches: (source, sequence) pairs already handled.
+ * This is the termination condition, the same guard the node-removal wave
+ * and the public-message wave use. */
+typedef struct
+{
+    uint32_t source;
+    uint16_t sequence;
+} file_wave_seen_t;
+
+static file_wave_seen_t file_relay_seen[RADIO_FILE_RELAY_CACHE_SIZE];
+static size_t file_relay_seen_next;
+static file_wave_seen_t file_removal_seen[RADIO_FILE_REMOVAL_CACHE_SIZE];
+static size_t file_removal_seen_next;
+
+/* --- small helpers -------------------------------------------------------- */
+
+/* The name rule every file in the vault obeys (see radio.h). */
+bool mesh_file_name_is_valid(const char *name)
+{
+    if (name == NULL || name[0] == '\0')
+        return false;
+
+    size_t length = strlen(name);
+    if (length > RADIO_FILE_NAME_MAX)
+        return false;
+
+    char first = name[0];
+    if ((first < '0' || first > '9') &&
+        (first < 'a' || first > 'z') &&
+        (first < 'A' || first > 'Z'))
+        return false;
+
+    for (size_t i = 1; i < length; ++i)
+    {
+        char character = name[i];
+        bool allowed =
+            (character >= '0' && character <= '9') ||
+            (character >= 'a' && character <= 'z') ||
+            (character >= 'A' && character <= 'Z') ||
+            character == '.' || character == '_' || character == '-';
+        if (!allowed)
+            return false;
+    }
+
+    return true;
+}
+
+static int file_hex_value(char character)
+{
+    if (character >= '0' && character <= '9')
+        return character - '0';
+    if (character >= 'a' && character <= 'f')
+        return character - 'a' + 10;
+    if (character >= 'A' && character <= 'F')
+        return character - 'A' + 10;
+    return -1;
+}
+
+static bool file_hex_to_bytes(const char *text,
+                              size_t length,
+                              uint8_t *out,
+                              size_t out_length)
+{
+    if (text == NULL || out == NULL || length != 2u * out_length)
+        return false;
+
+    for (size_t i = 0; i < out_length; ++i)
+    {
+        int high = file_hex_value(text[2u * i]);
+        int low = file_hex_value(text[2u * i + 1u]);
+        if (high < 0 || low < 0)
+            return false;
+        out[i] = (uint8_t)((high << 4) | low);
+    }
+    return true;
+}
+
+static void file_hex_from_bytes(const uint8_t *data,
+                                size_t length,
+                                char *out)
+{
+    static const char digits[] = "0123456789abcdef";
+
+    if (data == NULL || out == NULL)
+        return;
+
+    for (size_t i = 0; i < length; ++i)
+    {
+        out[2u * i] = digits[data[i] >> 4];
+        out[2u * i + 1u] = digits[data[i] & 0x0Fu];
+    }
+    out[2u * length] = '\0';
+}
+
+static bool file_parse_u32(const char *text, size_t length, uint32_t *value)
+{
+    if (text == NULL || value == NULL || length == 0 || length > 10u)
+        return false;
+
+    uint32_t result = 0;
+    for (size_t i = 0; i < length; ++i)
+    {
+        if (text[i] < '0' || text[i] > '9')
+            return false;
+        result = result * 10u + (uint32_t)(text[i] - '0');
+    }
+    *value = result;
+    return true;
+}
+
+static bool file_parse_hex_u32(const char *text, size_t length,
+                               uint32_t *value)
+{
+    if (text == NULL || value == NULL || length != 8u)
+        return false;
+
+    uint32_t result = 0;
+    for (size_t i = 0; i < 8u; ++i)
+    {
+        int digit = file_hex_value(text[i]);
+        if (digit < 0)
+            return false;
+        result = (result << 4) | (uint32_t)digit;
+    }
+    *value = result;
+    return true;
+}
+
+/* The chunk storage name: meshchunk_<first 4 bytes of SHA-256(name), hex>
+ * _<index>. Both sides derive it from the name alone, so it never has to
+ * travel, and two files with the same name from different owners cannot
+ * collide on storage. */
+static void file_token_from_name(const char *name, uint8_t token[4])
+{
+    uint8_t digest[32];
+    sha256_hash((const uint8_t *)name, strlen(name), digest);
+    memcpy(token, digest, 4);
+}
+
+static void file_chunk_storage_name(char *out,
+                                    size_t out_size,
+                                    const char *name,
+                                    uint16_t index)
+{
+    uint8_t token[4];
+    file_token_from_name(name, token);
+    snprintf(out,
+             out_size,
+             "meshchunk_%02X%02X%02X%02X_%u",
+             token[0], token[1], token[2], token[3],
+             (unsigned)index);
+}
+
+static void file_own_storage_name(char *out,
+                                  size_t out_size,
+                                  const char *name)
+{
+    snprintf(out, out_size, "meshfile_%s", name);
+}
+
+/* The storage-headroom rule: free space must cover `needed` PLUS the 10%
+ * safety margin (a 10 KiB file needs 11 KiB free). *free_bytes_out is
+ * filled whenever the query itself worked, so callers can report the real
+ * numbers in a failure message. */
+static bool mesh_storage_has_room(uint32_t needed,
+                                  ftp_client_t *ftp,
+                                  uint32_t *free_bytes_out)
+{
+    if (free_bytes_out == NULL)
+        return false;
+
+    *free_bytes_out = 0;
+    if (!mesh_storage_get_free(ftp, free_bytes_out))
+        return false;
+
+    return *free_bytes_out >= needed + needed / MESH_STORAGE_HEADROOM_PERCENT;
+}
+
+/* Download callbacks for the two scratch buffers. */
+static void file_chunk_read_cb(uint8_t *data, uint16_t length)
+{
+    size_t available = sizeof(file_chunk_scratch) - file_chunk_scratch_length;
+
+    if (length > available)
+        length = (uint16_t)available;
+
+    memcpy(&file_chunk_scratch[file_chunk_scratch_length], data, length);
+    file_chunk_scratch_length += length;
+}
+
+static void file_whole_file_read_cb(uint8_t *data, uint16_t length)
+{
+    size_t available = sizeof(file_whole_file_scratch) -
+                       file_whole_file_scratch_length;
+
+    if (length > available)
+        length = (uint16_t)available;
+
+    memcpy(&file_whole_file_scratch[file_whole_file_scratch_length],
+           data,
+           length);
+    file_whole_file_scratch_length += length;
+}
+
+/* --- the registry --------------------------------------------------------- */
+
+static void global_file_list_text_cb(uint8_t *data, uint16_t length)
+{
+    size_t available = sizeof(global_file_list_text) -
+                       global_file_list_text_length - 1u;
+
+    if (length > available)
+    {
+        global_file_list_text_overflow = true;
+        return;
+    }
+
+    memcpy(&global_file_list_text[global_file_list_text_length],
+           data,
+           length);
+    global_file_list_text_length += length;
+    global_file_list_text[global_file_list_text_length] = '\0';
+}
+
+/* Pull the registry into the buffer. A file that is not there yet is a
+ * legitimate EMPTY registry, so only an overflow makes this fail. */
+static bool file_registry_download(ftp_client_t *ftp)
+{
+    if (ftp == NULL)
+        return false;
+
+    global_file_list_text_length = 0;
+    global_file_list_text_overflow = false;
+    global_file_list_text[0] = '\0';
+
+    (void)ftp_download(ftp,
+                       RADIO_GLOBAL_FILE_LIST_FILE,
+                       global_file_list_text_cb);
+
+    return !global_file_list_text_overflow;
+}
+
+/* One registry line, parsed:
+ *   name:size:sha256_of_file:owner:chunk_holders:owner_signature
+ * The holders field itself contains ':' ("index:addresses"), so the first
+ * four colons are found left to right and the holders/signature split uses
+ * the LAST colon - a signature is hex and never contains one. The pointers
+ * into the line stay valid while the buffer does. */
+typedef struct
+{
+    char name[RADIO_FILE_NAME_MAX + 1u];
+    uint32_t size;
+    uint8_t sha256[32];
+    uint32_t owner;
+    const char *holders_start;
+    const char *holders_end;
+    const char *signed_prefix;
+    size_t signed_prefix_length;
+    uint8_t signature[RADIO_DH_SIGNATURE_SIZE];
+} file_registry_entry_t;
+
+static bool file_registry_parse_entry(const char *line,
+                                      file_registry_entry_t *entry)
+{
+    if (line == NULL || entry == NULL || line[0] == '\0')
+        return false;
+
+    const char *colon = strchr(line, ':');
+    if (colon == NULL)
+        return false;
+
+    size_t name_length = (size_t)(colon - line);
+    if (name_length == 0 || name_length > RADIO_FILE_NAME_MAX)
+        return false;
+
+    memcpy(entry->name, line, name_length);
+    entry->name[name_length] = '\0';
+    if (!mesh_file_name_is_valid(entry->name))
+        return false;
+
+    const char *cursor = colon + 1;
+    colon = strchr(cursor, ':');
+    if (colon == NULL)
+        return false;
+
+    uint32_t size;
+    if (!file_parse_u32(cursor, (size_t)(colon - cursor), &size) ||
+        size == 0 || size > RADIO_FILE_MAX_SIZE)
+        return false;
+    entry->size = size;
+
+    cursor = colon + 1;
+    colon = strchr(cursor, ':');
+    if (colon == NULL || (size_t)(colon - cursor) != 64u)
+        return false;
+    if (!file_hex_to_bytes(cursor, 64u, entry->sha256,
+                           sizeof(entry->sha256)))
+        return false;
+
+    cursor = colon + 1;
+    colon = strchr(cursor, ':');
+    if (colon == NULL || (size_t)(colon - cursor) != 8u)
+        return false;
+    if (!file_parse_hex_u32(cursor, 8u, &entry->owner) ||
+        entry->owner == 0)
+        return false;
+
+    const char *last_colon = strrchr(line, ':');
+    if (last_colon == NULL || last_colon <= colon)
+        return false;
+
+    entry->holders_start = colon + 1;
+    entry->holders_end = last_colon;
+    entry->signed_prefix = line;
+    entry->signed_prefix_length = (size_t)(last_colon - line);
+
+    const char *signature = last_colon + 1;
+    if (strlen(signature) != 2u * RADIO_DH_SIGNATURE_SIZE)
+        return false;
+    if (!file_hex_to_bytes(signature,
+                           2u * RADIO_DH_SIGNATURE_SIZE,
+                           entry->signature,
+                           sizeof(entry->signature)))
+        return false;
+
+    return true;
+}
+
+/* The signature gate: the owner's public key comes from the ledger (the
+ * same lookup every signed-packet verification uses), and the signed
+ * input is everything before the signature field. */
+static bool file_entry_signature_is_valid(const file_registry_entry_t *entry,
+                                          ftp_client_t *ftp)
+{
+    mpz_t exponent;
+    mpz_t modulus;
+    mpz_init(exponent);
+    mpz_init(modulus);
+
+    bool valid = radio_load_rsa_public_key(ftp, entry->owner,
+                                           exponent, modulus);
+    if (valid)
+        valid = radio_rsa_verify_sha256(
+            (const uint8_t *)entry->signed_prefix,
+            entry->signed_prefix_length,
+            entry->signature,
+            exponent,
+            modulus);
+
+    mpz_clear(exponent);
+    mpz_clear(modulus);
+    return valid;
+}
+
+/* Extract just the name and owner of a line, without the full validation:
+ * used by the removal scan, where a damaged entry should still be
+ * removable. */
+static bool file_entry_identity(const char *line,
+                                char *name,
+                                size_t name_size,
+                                uint32_t *owner)
+{
+    const char *colon = strchr(line, ':');
+    if (colon == NULL)
+        return false;
+
+    size_t name_length = (size_t)(colon - line);
+    if (name_length == 0 || name_length >= name_size)
+        return false;
+
+    memcpy(name, line, name_length);
+    name[name_length] = '\0';
+
+    /* The owner is the fourth field. */
+    const char *cursor = colon + 1;
+    for (int field = 0; field < 2; ++field)
+    {
+        colon = strchr(cursor, ':');
+        if (colon == NULL)
+            return false;
+        cursor = colon + 1;
+    }
+
+    colon = strchr(cursor, ':');
+    if (colon == NULL || (size_t)(colon - cursor) != 8u)
+        return false;
+
+    return file_parse_hex_u32(cursor, 8u, owner);
+}
+
+/* Find one file's entry in the registry, signature verified. The entry's
+ * pointers refer to the registry buffer and stay valid until the next
+ * download. */
+static bool file_registry_find(ftp_client_t *ftp,
+                               const char *name,
+                               file_registry_entry_t *entry)
+{
+    if (ftp == NULL || entry == NULL || !mesh_file_name_is_valid(name))
+        return false;
+
+    if (!file_registry_download(ftp))
+        return false;
+
+    char *cursor = global_file_list_text;
+    while (*cursor != '\0')
+    {
+        char *eol = strchr(cursor, '\n');
+        bool templaced = (eol != NULL);
+        char saved = 0;
+
+        if (templaced)
+        {
+            saved = *eol;
+            *eol = '\0';
+        }
+
+        file_registry_entry_t candidate;
+        bool found =
+            file_registry_parse_entry(cursor, &candidate) &&
+            strcmp(candidate.name, name) == 0 &&
+            file_entry_signature_is_valid(&candidate, ftp);
+
+        if (templaced)
+            *eol = saved;
+
+        if (found)
+        {
+            *entry = candidate;
+            return true;
+        }
+
+        if (eol == NULL)
+            break;
+        cursor = eol + 1;
+    }
+
+    return false;
+}
+
+/* Is this name already in the registry (any owner)? */
+static bool file_registry_name_exists(ftp_client_t *ftp,
+                                      const char *name)
+{
+    if (ftp == NULL || !mesh_file_name_is_valid(name))
+        return false;
+
+    if (!file_registry_download(ftp))
+        return false;
+
+    char entry_name[RADIO_FILE_NAME_MAX + 1u];
+    uint32_t owner;
+
+    char *cursor = global_file_list_text;
+    while (*cursor != '\0')
+    {
+        char *eol = strchr(cursor, '\n');
+        bool templaced = (eol != NULL);
+        char saved = 0;
+
+        if (templaced)
+        {
+            saved = *eol;
+            *eol = '\0';
+        }
+
+        bool found =
+            file_entry_identity(cursor,
+                                entry_name,
+                                sizeof(entry_name),
+                                &owner) &&
+            strcmp(entry_name, name) == 0;
+
+        if (templaced)
+            *eol = saved;
+
+        if (found)
+            return true;
+
+        if (eol == NULL)
+            break;
+        cursor = eol + 1;
+    }
+
+    return false;
+}
+
+/* Append one (already signed and verified) entry line, refusing to exceed
+ * the registry's file count or byte budget. */
+static bool file_registry_add_entry(ftp_client_t *ftp,
+                                    const char *entry_line)
+{
+    if (ftp == NULL || entry_line == NULL || entry_line[0] == '\0')
+        return false;
+    if (strchr(entry_line, '\n') != NULL ||
+        strchr(entry_line, '\r') != NULL)
+        return false;
+
+    if (!file_registry_download(ftp))
+        return false;
+
+    /* Count the entries already registered. */
+    size_t entry_count = 0;
+    const char *scan = global_file_list_text;
+    while (*scan != '\0')
+    {
+        const char *eol = strchr(scan, '\n');
+        size_t line_length = eol != NULL ? (size_t)(eol - scan)
+                                         : strlen(scan);
+        if (line_length > 0)
+            ++entry_count;
+        if (eol == NULL)
+            break;
+        scan = eol + 1;
+    }
+
+    if (entry_count >= RADIO_FILE_REGISTRY_MAX_FILES)
+        return false;
+
+    size_t line_length = strlen(entry_line);
+    if (global_file_list_text_length + line_length + 2u >
+        sizeof(global_file_list_text) - 1u)
+        return false;
+
+    if (global_file_list_text_length > 0u &&
+        global_file_list_text[global_file_list_text_length - 1u] != '\n')
+        global_file_list_text[global_file_list_text_length++] = '\n';
+
+    memcpy(&global_file_list_text[global_file_list_text_length],
+           entry_line,
+           line_length);
+    global_file_list_text_length += line_length;
+    global_file_list_text[global_file_list_text_length++] = '\n';
+    global_file_list_text[global_file_list_text_length] = '\0';
+
+    if (!ftp_upload(ftp,
+                    RADIO_GLOBAL_FILE_LIST_FILE,
+                    (uint8_t *)global_file_list_text,
+                    (uint32_t)global_file_list_text_length))
+        return false;
+
+    ++file_registry_changes;
+    return true;
+}
+
+/* Rewrite the registry without the entry for `name` (owned by `owner`,
+ * or any owner when owner == 0). Idempotent: a registry that does not
+ * have the entry is already "removed". */
+static bool file_registry_remove_entry(ftp_client_t *ftp,
+                                       const char *name,
+                                       uint32_t owner)
+{
+    if (ftp == NULL || !mesh_file_name_is_valid(name))
+        return false;
+
+    if (!file_registry_download(ftp))
+        return false;
+
+    if (global_file_list_text_length == 0)
+        return true;
+
+    char *read = global_file_list_text;
+    char *write = global_file_list_text;
+    bool removed_any = false;
+
+    while (*read != '\0')
+    {
+        char *eol = strchr(read, '\n');
+        size_t line_length = eol != NULL ? (size_t)(eol - read)
+                                         : strlen(read);
+        bool skip = false;
+
+        if (line_length > 0)
+        {
+            char saved = 0;
+            bool templaced = (eol != NULL);
+            if (templaced)
+            {
+                saved = *eol;
+                *eol = '\0';
+            }
+
+            char entry_name[RADIO_FILE_NAME_MAX + 1u];
+            uint32_t entry_owner;
+            skip =
+                file_entry_identity(read,
+                                    entry_name,
+                                    sizeof(entry_name),
+                                    &entry_owner) &&
+                strcmp(entry_name, name) == 0 &&
+                (owner == 0 || entry_owner == owner);
+
+            if (templaced)
+                *eol = saved;
+        }
+
+        size_t move_length = line_length + (eol != NULL ? 1u : 0u);
+
+        if (skip)
+        {
+            removed_any = true;
+            read += move_length;
+            continue;
+        }
+
+        if (write != read)
+            memmove(write, read, move_length);
+        write += move_length;
+        read += move_length;
+    }
+
+    *write = '\0';
+    global_file_list_text_length = (size_t)(write - global_file_list_text);
+
+    if (!removed_any)
+        return true;
+
+    if (!ftp_upload(ftp,
+                    RADIO_GLOBAL_FILE_LIST_FILE,
+                    (uint8_t *)global_file_list_text,
+                    (uint32_t)global_file_list_text_length))
+        return false;
+
+    ++file_registry_changes;
+    return true;
+}
+
+/* The website's list: one "name|size|owner|chunks" line per VALID entry.
+ * Entries whose signature does not verify are not listed - the site shows
+ * only what can be proven. */
+bool File_List_Format(ftp_client_t *ftp, char *out, size_t out_size)
+{
+    if (ftp == NULL || out == NULL || out_size == 0)
+        return false;
+
+    if (!file_registry_download(ftp))
+        return false;
+
+    out[0] = '\0';
+    size_t used = 0;
+
+    char *cursor = global_file_list_text;
+    while (*cursor != '\0')
+    {
+        char *eol = strchr(cursor, '\n');
+        bool templaced = (eol != NULL);
+        char saved = 0;
+
+        if (templaced)
+        {
+            saved = *eol;
+            *eol = '\0';
+        }
+
+        if (*cursor != '\0')
+        {
+            file_registry_entry_t entry;
+            if (file_registry_parse_entry(cursor, &entry) &&
+                file_entry_signature_is_valid(&entry, ftp))
+            {
+                uint32_t chunks =
+                    (entry.size + RADIO_FILE_CHUNK_SIZE - 1u) /
+                    RADIO_FILE_CHUNK_SIZE;
+
+                int written = snprintf(out + used,
+                                       out_size - used,
+                                       "%s|%u|%08lX|%u\n",
+                                       entry.name,
+                                       (unsigned)entry.size,
+                                       (unsigned long)entry.owner,
+                                       (unsigned)chunks);
+
+                if (written < 0 ||
+                    (size_t)written >= out_size - used)
+                    break; /* the output buffer is full */
+                used += (size_t)written;
+            }
+        }
+
+        if (templaced)
+            *eol = saved;
+
+        if (eol == NULL)
+            break;
+        cursor = eol + 1;
+    }
+
+    return true;
+}
+
+bool file_registry_exists(ftp_client_t *ftp)
+{
+    if (ftp == NULL)
+        return false;
+
+    global_file_list_text_length = 0;
+    global_file_list_text_overflow = false;
+    global_file_list_text[0] = '\0';
+
+    bool downloaded = ftp_download(ftp,
+                                   RADIO_GLOBAL_FILE_LIST_FILE,
+                                   global_file_list_text_cb);
+
+    return downloaded && !global_file_list_text_overflow;
+}
+
+uint32_t file_registry_change_counter(void)
+{
+    return file_registry_changes;
+}
+
+/* --- the offer table ------------------------------------------------------- */
+
+static file_chunk_offer_t *file_chunk_offer_find(uint32_t source,
+                                                 uint16_t transfer_id)
+{
+    for (size_t i = 0; i < RADIO_FILE_OFFER_SLOTS; ++i)
+    {
+        file_chunk_offer_t *offer = &file_chunk_offers[i];
+
+        if (!offer->active)
+            continue;
+
+        if (time_reached(offer->expires_at))
+        {
+            /* The chunk never arrived: free the slot. */
+            offer->active = false;
+            continue;
+        }
+
+        if (offer->source == source && offer->transfer_id == transfer_id)
+            return offer;
+    }
+
+    return NULL;
+}
+
+static file_chunk_offer_t *file_chunk_offer_slot_free(void)
+{
+    for (size_t i = 0; i < RADIO_FILE_OFFER_SLOTS; ++i)
+    {
+        file_chunk_offer_t *offer = &file_chunk_offers[i];
+        if (!offer->active || time_reached(offer->expires_at))
+            return offer;
+    }
+
+    return NULL;
+}
+
+/* --- the wave seen-caches -------------------------------------------------- */
+
+static bool file_relay_seen_match(uint32_t source, uint16_t sequence)
+{
+    for (size_t i = 0; i < RADIO_FILE_RELAY_CACHE_SIZE; ++i)
+        if (file_relay_seen[i].source == source &&
+            file_relay_seen[i].sequence == sequence)
+            return true;
+    return false;
+}
+
+static void file_relay_seen_mark(uint32_t source, uint16_t sequence)
+{
+    file_relay_seen[file_relay_seen_next].source = source;
+    file_relay_seen[file_relay_seen_next].sequence = sequence;
+    file_relay_seen_next =
+        (file_relay_seen_next + 1u) % RADIO_FILE_RELAY_CACHE_SIZE;
+}
+
+static bool file_removal_seen_match(uint32_t source, uint16_t sequence)
+{
+    for (size_t i = 0; i < RADIO_FILE_REMOVAL_CACHE_SIZE; ++i)
+        if (file_removal_seen[i].source == source &&
+            file_removal_seen[i].sequence == sequence)
+            return true;
+    return false;
+}
+
+static void file_removal_seen_mark(uint32_t source, uint16_t sequence)
+{
+    file_removal_seen[file_removal_seen_next].source = source;
+    file_removal_seen[file_removal_seen_next].sequence = sequence;
+    file_removal_seen_next =
+        (file_removal_seen_next + 1u) % RADIO_FILE_REMOVAL_CACHE_SIZE;
+}
+
+/* --- sending one chunk, fragment by fragment --------------------------------
+ * The same shape as radio_send_fragmented_message: every fragment of one
+ * chunk shares its sequence number, each is acknowledged with its offset
+ * before the next goes out, and a fragment that is not acknowledged is
+ * resent (the receiver recognises exact duplicates and re-ACKs them).
+ * The difference is the envelope: transfer_id, the chunk's total length,
+ * the offset, and the CRC-32 of the WHOLE chunk in every fragment. */
+static bool file_send_chunk_fragments(e32_t *device,
+                                      uint32_t source,
+                                      uint32_t destination,
+                                      const uint32_t *route,
+                                      uint8_t route_length,
+                                      uint16_t first_hop_local_address,
+                                      uint16_t transfer_id,
+                                      uint16_t sequence,
+                                      const uint8_t *chunk,
+                                      uint16_t chunk_length,
+                                      uint32_t chunk_crc)
+{
+    if (device == NULL || route == NULL || chunk == NULL ||
+        chunk_length == 0 || chunk_length > RADIO_FILE_CHUNK_SIZE ||
+        route_length < 2u || route_length > RADIO_MAX_ROUTE_ADDRESSES)
+        return false;
+
+    size_t payload_capacity = radio_route_payload_capacity(route_length);
+    if (payload_capacity <= RADIO_FILE_CHUNK_HEADER_SIZE)
+        return false;
+
+    size_t fragment_capacity = payload_capacity -
+                               RADIO_FILE_CHUNK_HEADER_SIZE;
+    if (fragment_capacity == 0)
+        return false;
+
+    for (uint16_t offset = 0; offset < chunk_length;)
+    {
+        uint16_t remaining = (uint16_t)(chunk_length - offset);
+        uint16_t piece = remaining > (uint16_t)fragment_capacity
+                             ? (uint16_t)fragment_capacity
+                             : remaining;
+
+        radio_write_u16_be(file_chunk_fragment_scratch, transfer_id);
+        radio_write_u16_be(&file_chunk_fragment_scratch[2], chunk_length);
+        radio_write_u16_be(&file_chunk_fragment_scratch[4], offset);
+        radio_write_u32_be(&file_chunk_fragment_scratch[6], chunk_crc);
+        memcpy(&file_chunk_fragment_scratch[RADIO_FILE_CHUNK_HEADER_SIZE],
+               chunk + offset,
+               piece);
+
+        radio_packet_t packet;
+        if (!radio_packet_create(&packet,
+                                 source,
+                                 destination,
+                                 RADIO_CMD_SEND_FILE_CHUNK,
+                                 RADIO_FLAG_FRAGMENT | RADIO_FLAG_ACK_REQUEST,
+                                 sequence) ||
+            !radio_packet_set_path(&packet, route, route_length) ||
+            !radio_packet_set_data(&packet,
+                                   file_chunk_fragment_scratch,
+                                   (uint16_t)(RADIO_FILE_CHUNK_HEADER_SIZE +
+                                              piece)))
+            return false;
+
+        bool acknowledged = false;
+        for (uint8_t attempt = 0;
+             attempt < RADIO_FILE_CHUNK_RETRIES && !acknowledged;
+             ++attempt)
+        {
+            if (attempt > 0u)
+                printf("[FILE] Resending command %04X fragment at offset %u "
+                       "(attempt %u/%u)\n",
+                       (unsigned)RADIO_CMD_SEND_FILE_CHUNK,
+                       (unsigned int)offset,
+                       (unsigned int)(attempt + 1u),
+                       (unsigned)RADIO_FILE_CHUNK_RETRIES);
+
+            if (!radio_send_packet(device,
+                                   &packet,
+                                   first_hop_local_address,
+                                   0))
+                continue;
+
+            absolute_time_t timeout =
+                make_timeout_time_ms(RADIO_FILE_CHUNK_ACK_TIMEOUT_MS);
+            while (!time_reached(timeout))
+            {
+                radio_packet_t response;
+                if (!radio_receive_packet(device, &response))
+                {
+                    sleep_ms(1);
+                    continue;
+                }
+
+                if (response.command == RADIO_CMD_ACK &&
+                    (response.flags & RADIO_FLAG_ACK) != 0 &&
+                    response.source == destination &&
+                    response.destination == source &&
+                    response.sequence == sequence &&
+                    response.length == RADIO_DH_FRAGMENT_ACK_SIZE &&
+                    radio_read_u16_be_value(response.data) == offset)
+                {
+                    acknowledged = true;
+                    break;
+                }
+            }
+        }
+
+        if (!acknowledged)
+        {
+            printf("[FILE] Command %04X fragment at offset %u was not "
+                   "acknowledged by %08lX\n",
+                   (unsigned)RADIO_CMD_SEND_FILE_CHUNK,
+                   (unsigned int)offset,
+                   (unsigned long)destination);
+            return false;
+        }
+
+        offset = (uint16_t)(offset + piece);
+    }
+
+    return true;
+}
+
+/* --- ranking the holders ----------------------------------------------------
+ * "Ask the node 3 hops away, not the one 7 hops away": every holder of the
+ * chunk is measured with Find_Shortest_Global_Route - the SAME breadth-
+ * first search the private letters and DH exchanges route with - and the
+ * list comes out closest-first, ties broken by the lowest address. */
+static bool file_rank_holders(uint32_t global_address,
+                              ftp_client_t *ftp,
+                              const file_registry_entry_t *entry,
+                              uint16_t chunk_index,
+                              uint32_t *holders,
+                              uint8_t *holder_count)
+{
+    if (holders == NULL || holder_count == NULL)
+        return false;
+
+    uint32_t candidates[8];
+    uint8_t candidate_count = 0;
+
+    /* The holders field: "0:A1,A2 1:A3 2:A4 ...". Pull out the group for
+     * this chunk index. */
+    const char *cursor = entry->holders_start;
+    while (cursor < entry->holders_end && candidate_count < 8u)
+    {
+        while (cursor < entry->holders_end && *cursor == ' ')
+            ++cursor;
+        if (cursor >= entry->holders_end)
+            break;
+
+        const char *group_end = cursor;
+        while (group_end < entry->holders_end && *group_end != ' ')
+            ++group_end;
+
+        const char *colon = memchr(cursor,
+                                   ':',
+                                   (size_t)(group_end - cursor));
+        if (colon != NULL)
+        {
+            uint32_t index;
+            if (file_parse_u32(cursor, (size_t)(colon - cursor), &index) &&
+                index == chunk_index)
+            {
+                const char *address = colon + 1;
+                while (address < group_end && candidate_count < 8u)
+                {
+                    const char *comma =
+                        memchr(address,
+                               ',',
+                               (size_t)(group_end - address));
+                    const char *address_end =
+                        comma != NULL ? comma : group_end;
+
+                    uint32_t holder;
+                    if (file_parse_hex_u32(address,
+                                           (size_t)(address_end - address),
+                                           &holder) &&
+                        holder != 0 &&
+                        holder != global_address)
+                        candidates[candidate_count++] = holder;
+
+                    if (comma == NULL)
+                        break;
+                    address = comma + 1;
+                }
+            }
+        }
+
+        cursor = group_end;
+    }
+
+    /* Rank: insertion sort by (hop distance, address). */
+    uint32_t ranked[8];
+    uint8_t ranked_hops[8];
+    uint8_t ranked_count = 0;
+
+    for (uint8_t i = 0; i < candidate_count; ++i)
+    {
+        uint32_t path[RADIO_MAX_ROUTE_ADDRESSES];
+        uint8_t path_length = 0;
+
+        if (!Find_Shortest_Global_Route(global_address,
+                                        candidates[i],
+                                        ftp,
+                                        path,
+                                        &path_length))
+            continue;
+
+        uint8_t distance = (uint8_t)(path_length - 1u);
+
+        uint8_t position = ranked_count;
+        while (position > 0u &&
+               (ranked_hops[position - 1u] > distance ||
+                (ranked_hops[position - 1u] == distance &&
+                 ranked[position - 1u] > candidates[i])))
+        {
+            ranked_hops[position] = ranked_hops[position - 1u];
+            ranked[position] = ranked[position - 1u];
+            --position;
+        }
+
+        ranked_hops[position] = distance;
+        ranked[position] = candidates[i];
+        ++ranked_count;
+    }
+
+    *holder_count = ranked_count;
+    memcpy(holders, ranked, (size_t)ranked_count * sizeof(uint32_t));
+    return true;
+}
+
+/* --- the puller: ask one holder for one chunk -------------------------------- */
+static bool file_request_part_from(uint32_t global_address,
+                                   uint32_t holder,
+                                   const char *name,
+                                   uint16_t chunk_index,
+                                   uint16_t chunk_length,
+                                   uint8_t *out,
+                                   uint32_t *length,
+                                   e32_t *radio,
+                                   ftp_client_t *ftp)
+{
+    /* Route to the holder: one hop when it is a neighbour, the BFS route
+     * when it is not - the same machinery the private letters use. */
+    uint32_t route[RADIO_MAX_ROUTE_ADDRESSES];
+    uint8_t route_length = 0;
+
+    if (!Find_Shortest_Global_Route(global_address,
+                                    holder,
+                                    ftp,
+                                    route,
+                                    &route_length) ||
+        route_length < 2u ||
+        route[0] != global_address ||
+        route[route_length - 1u] != holder)
+        return false;
+
+    uint16_t next_hop_local_address = 0;
+    if (!radio_find_neighbor_local_address(ftp,
+                                           route[1],
+                                           &next_hop_local_address))
+        return false;
+
+    /* The request: [name_len][name][chunk_index]. */
+    uint8_t request_data[1u + RADIO_FILE_NAME_MAX + 2u];
+    request_data[0] = (uint8_t)strlen(name);
+    memcpy(&request_data[1], name, strlen(name));
+    radio_write_u16_be(&request_data[1u + strlen(name)], chunk_index);
+
+    for (uint8_t attempt = 0; attempt <= RADIO_FILE_PART_RESENDS; ++attempt)
+    {
+        radio_packet_t request;
+        if (!radio_packet_create(&request,
+                                 global_address,
+                                 holder,
+                                 RADIO_CMD_REQUEST_FILE_PART,
+                                 0,
+                                 radio_next_join_sequence()) ||
+            !radio_packet_set_path(&request, route, route_length) ||
+            !radio_packet_set_data(&request,
+                                   request_data,
+                                   (uint16_t)(1u + strlen(name) + 2u)))
+            return false;
+
+        if (!radio_send_packet(radio, &request, next_hop_local_address, 0))
+            continue;
+
+        /* Reassemble the answer. The pull slot is fresh for every attempt. */
+        file_chunk_pull_reassembly.holder = holder;
+        file_chunk_pull_reassembly.total = chunk_length;
+        file_chunk_pull_reassembly.crc = 0;
+        file_chunk_pull_reassembly.received = 0;
+
+        bool complete = false;
+        absolute_time_t deadline =
+            make_timeout_time_ms(RADIO_FILE_PART_ATTEMPT_TIMEOUT_MS);
+
+        while (!time_reached(deadline) && !complete)
+        {
+            radio_packet_t response;
+            if (!radio_receive_packet(radio, &response))
+            {
+                sleep_ms(1);
+                continue;
+            }
+
+            if (response.command != RADIO_CMD_SEND_FILE_CHUNK ||
+                (response.flags & RADIO_FLAG_FRAGMENT) == 0 ||
+                response.source != holder ||
+                response.destination != global_address ||
+                response.length <= RADIO_FILE_CHUNK_HEADER_SIZE)
+                continue;
+
+            uint16_t transfer_id = radio_read_u16_be_value(response.data);
+            uint16_t total = radio_read_u16_be_value(&response.data[2]);
+            uint16_t offset = radio_read_u16_be_value(&response.data[4]);
+            uint32_t crc = radio_read_u32_be(&response.data[6]);
+            uint16_t piece_length = (uint16_t)(response.length -
+                                               RADIO_FILE_CHUNK_HEADER_SIZE);
+
+            bool fragment_valid =
+                transfer_id == RADIO_FILE_TRANSFER_ID_PULL &&
+                total == chunk_length &&
+                piece_length <=
+                    radio_route_payload_capacity(response.path_length) -
+                    RADIO_FILE_CHUNK_HEADER_SIZE &&
+                offset < total &&
+                (uint32_t)offset + piece_length <= total;
+
+            if (!fragment_valid)
+                continue;
+
+            /* The first fragment fixes the whole-chunk CRC. */
+            if (file_chunk_pull_reassembly.received == 0u)
+                file_chunk_pull_reassembly.crc = crc;
+            else if (file_chunk_pull_reassembly.crc != crc)
+            {
+                printf("[FILE] Chunk from %08lX changed its CRC "
+                       "mid-transfer; giving up on it\n",
+                       (unsigned long)holder);
+                return false;
+            }
+
+            /* A fragment already received? ACK it again and move on. */
+            if (offset < file_chunk_pull_reassembly.received)
+            {
+                if (memcmp(&file_chunk_pull_reassembly.data[offset],
+                           &response.data[RADIO_FILE_CHUNK_HEADER_SIZE],
+                           piece_length) == 0)
+                {
+                    (void)radio_send_fragment_ack(global_address,
+                                                  radio,
+                                                  ftp,
+                                                  &response,
+                                                  offset);
+                }
+                continue;
+            }
+
+            if (offset != file_chunk_pull_reassembly.received)
+                continue; /* a gap: the sender's retries will fill it */
+
+            memcpy(&file_chunk_pull_reassembly.data[file_chunk_pull_reassembly.received],
+                   &response.data[RADIO_FILE_CHUNK_HEADER_SIZE],
+                   piece_length);
+            file_chunk_pull_reassembly.received += piece_length;
+
+            if (!radio_send_fragment_ack(global_address,
+                                         radio,
+                                         ftp,
+                                         &response,
+                                         offset))
+                printf("[FILE] Could not acknowledge chunk fragment "
+                       "at offset %u\n",
+                       (unsigned int)offset);
+
+            if (file_chunk_pull_reassembly.received ==
+                file_chunk_pull_reassembly.total)
+            {
+                if (radio_crc32(file_chunk_pull_reassembly.data,
+                                file_chunk_pull_reassembly.received) !=
+                    file_chunk_pull_reassembly.crc)
+                {
+                    printf("[FILE] Chunk from %08lX failed its CRC check\n",
+                           (unsigned long)holder);
+                    return false;
+                }
+
+                memcpy(out, file_chunk_pull_reassembly.data, chunk_length);
+                *length = chunk_length;
+                complete = true;
+            }
+        }
+
+        if (complete)
+            return true;
+
+        printf("[FILE] Holder %08lX did not answer the chunk request "
+               "(attempt %u)\n",
+               (unsigned long)holder,
+               (unsigned int)(attempt + 1u));
+    }
+
+    return false;
+}
+
+/* --- the public pull API ----------------------------------------------------- */
+
+bool File_Registry_Info(ftp_client_t *ftp,
+                        const char *name,
+                        uint32_t *file_size,
+                        uint8_t *sha256)
+{
+    if (ftp == NULL)
+        return false;
+
+    file_registry_entry_t entry;
+    if (!file_registry_find(ftp, name, &entry))
+        return false;
+
+    if (file_size != NULL)
+        *file_size = entry.size;
+    if (sha256 != NULL)
+        memcpy(sha256, entry.sha256, sizeof(entry.sha256));
+
+    return true;
+}
+
+bool File_Find_Best_Holders(uint32_t global_address,
+                            ftp_client_t *ftp,
+                            const char *name,
+                            uint16_t chunk_index,
+                            uint32_t *holders,
+                            uint8_t *holder_count)
+{
+    if (ftp == NULL || holders == NULL || holder_count == NULL)
+        return false;
+
+    file_registry_entry_t entry;
+    if (!file_registry_find(ftp, name, &entry))
+        return false;
+
+    return file_rank_holders(global_address,
+                             ftp,
+                             &entry,
+                             chunk_index,
+                             holders,
+                             holder_count);
+}
+
+bool File_Request_Part(uint32_t global_address,
+                       const char *name,
+                       uint16_t chunk_index,
+                       uint8_t *out,
+                       uint32_t *length,
+                       e32_t *radio,
+                       ftp_client_t *ftp)
+{
+    if (radio == NULL || ftp == NULL || global_address == 0 ||
+        out == NULL || length == NULL ||
+        !mesh_file_name_is_valid(name) ||
+        chunk_index >= RADIO_FILE_CHUNK_COUNT_MAX)
+        return false;
+
+    file_registry_entry_t entry;
+    if (!file_registry_find(ftp, name, &entry))
+        return false;
+
+    uint32_t offset = (uint32_t)chunk_index * RADIO_FILE_CHUNK_SIZE;
+    if (offset >= entry.size)
+        return false;
+
+    uint16_t chunk_length = (uint16_t)(entry.size - offset >
+                                         RADIO_FILE_CHUNK_SIZE
+                                         ? RADIO_FILE_CHUNK_SIZE
+                                         : entry.size - offset);
+
+    /* 1. A chunk copy this node accepted earlier. Its stored length must
+     *    match what the registry says this chunk is, or it is not the
+     *    chunk being asked for. */
+    char chunk_name[RADIO_FILE_CHUNK_NAME_MAX];
+    file_chunk_storage_name(chunk_name, sizeof(chunk_name),
+                            name, chunk_index);
+
+    file_chunk_scratch_length = 0;
+    if (ftp_download(ftp, chunk_name, file_chunk_read_cb) &&
+        file_chunk_scratch_length == chunk_length)
+    {
+        memcpy(out, file_chunk_scratch, chunk_length);
+        *length = chunk_length;
+        return true;
+    }
+
+    /* 2. This node OWNS the file, so its whole copy can serve any chunk. */
+    if (entry.owner == global_address)
+    {
+        char own_name[RADIO_FILE_OWN_NAME_MAX];
+        file_own_storage_name(own_name, sizeof(own_name), name);
+
+        file_whole_file_scratch_length = 0;
+        if (ftp_download(ftp, own_name, file_whole_file_read_cb) &&
+            file_whole_file_scratch_length >= offset + chunk_length)
+        {
+            memcpy(out,
+                   &file_whole_file_scratch[offset],
+                   chunk_length);
+            *length = chunk_length;
+            return true;
+        }
+    }
+
+    /* 3. Pull from the closest holders, in ranked order. */
+    uint32_t holders[8];
+    uint8_t holder_count = 0;
+
+    if (!file_rank_holders(global_address, ftp, &entry, chunk_index,
+                           holders, &holder_count))
+        return false;
+
+    uint8_t tried = 0;
+    for (uint8_t i = 0;
+         i < holder_count && tried < RADIO_FILE_HOLDER_TRY_MAX;
+         ++i)
+    {
+        if (file_request_part_from(global_address,
+                                   holders[i],
+                                   name,
+                                   chunk_index,
+                                   chunk_length,
+                                   out,
+                                   length,
+                                   radio,
+                                   ftp))
+            return true;
+        ++tried;
+    }
+
+    return false;
+}
+
+/* --- the uploader's whole pipeline ------------------------------------------ */
+
+/* Who holds each chunk of the file currently being uploaded (this node
+ * holds at most one upload at a time - the site serialises the actions -
+ * so one static record is enough). */
+static uint32_t file_upload_chunk_holders[RADIO_FILE_CHUNK_COUNT_MAX][2];
+static uint8_t file_upload_chunk_holder_counts[RADIO_FILE_CHUNK_COUNT_MAX];
+
+bool File_Upload_To_Mesh(uint32_t global_address,
+                         const char *name,
+                         const uint8_t *data,
+                         uint32_t length,
+                         e32_t *radio,
+                         ftp_client_t *ftp,
+                         mpz_t private_rsa_exponent,
+                         mpz_t rsa_modulus,
+                         char *status,
+                         size_t status_size)
+{
+    if (radio == NULL || ftp == NULL || global_address == 0 ||
+        !mesh_file_name_is_valid(name) ||
+        data == NULL || length == 0 || length > RADIO_FILE_MAX_SIZE)
+    {
+        if (status != NULL && status_size > 0)
+            snprintf(status, status_size, "invalid file name or size");
+        return false;
+    }
+
+    /* --- the storage rule: room for the file plus a 10% margin ---------- */
+    uint32_t free_bytes = 0;
+    if (!mesh_storage_has_room(length, ftp, &free_bytes))
+    {
+        uint32_t required =
+            length + length / MESH_STORAGE_HEADROOM_PERCENT;
+        if (status != NULL && status_size > 0)
+            snprintf(status,
+                     status_size,
+                     "not enough storage: %u bytes free, %u needed",
+                     (unsigned)free_bytes,
+                     (unsigned)required);
+        return false;
+    }
+
+    /* --- a name already in the registry belongs to a file that exists --- */
+    if (file_registry_name_exists(ftp, name))
+    {
+        if (status != NULL && status_size > 0)
+            snprintf(status,
+                     status_size,
+                     "\"%s\" is already registered in the mesh",
+                     name);
+        return false;
+    }
+
+    /* --- and the registry itself must have room for one more entry ------ */
+    if (!file_registry_download(ftp))
+    {
+        if (status != NULL && status_size > 0)
+            snprintf(status, status_size, "the file list could not be read");
+        return false;
+    }
+
+    size_t entry_count = 0;
+    const char *scan = global_file_list_text;
+    while (*scan != '\0')
+    {
+        const char *eol = strchr(scan, '\n');
+        size_t line_length = eol != NULL ? (size_t)(eol - scan)
+                                         : strlen(scan);
+        if (line_length > 0)
+            ++entry_count;
+        if (eol == NULL)
+            break;
+        scan = eol + 1;
+    }
+    if (entry_count >= RADIO_FILE_REGISTRY_MAX_FILES)
+    {
+        if (status != NULL && status_size > 0)
+            snprintf(status,
+                     status_size,
+                     "the mesh file registry is full (%u files)",
+                     (unsigned)entry_count);
+        return false;
+    }
+
+    /* --- the node's own whole copy --------------------------------------- */
+    char own_name[RADIO_FILE_OWN_NAME_MAX];
+    file_own_storage_name(own_name, sizeof(own_name), name);
+
+    /* ftp_upload() takes a non-const pointer but never writes to it. */
+    if (!ftp_upload(ftp,
+                    own_name,
+                    (uint8_t *)data,
+                    length))
+    {
+        if (status != NULL && status_size > 0)
+            snprintf(status, status_size, "could not store the file");
+        return false;
+    }
+
+    /* --- the file's fingerprint ------------------------------------------ */
+    uint8_t file_digest[32];
+    char file_digest_hex[65];
+    sha256_hash(data, length, file_digest);
+    file_hex_from_bytes(file_digest, sizeof(file_digest), file_digest_hex);
+
+    /* --- distribute the chunks -------------------------------------------- */
+    uint8_t chunk_count = (uint8_t)((length + RADIO_FILE_CHUNK_SIZE - 1u) /
+                                    RADIO_FILE_CHUNK_SIZE);
+
+    memset(file_upload_chunk_holders,
+           0,
+           sizeof(file_upload_chunk_holders));
+    memset(file_upload_chunk_holder_counts,
+           0,
+           sizeof(file_upload_chunk_holder_counts));
+
+    neighbor_file_length = 0;
+    neighbor_file_overflow = false;
+    bool neighbors_read =
+        ftp_download(ftp, "local_neighbors.txt", radio_neighbor_file_cb) &&
+        !neighbor_file_overflow;
+
+    radio_neighbor_t neighbors[RADIO_NEIGHBOR_COUNT_MAX];
+    uint8_t neighbor_count = 0;
+    if (neighbors_read && neighbor_file_length > 0)
+        neighbor_count = radio_parse_neighbor_file(neighbors,
+                                                   &neighbor_count) ?
+                         neighbor_count : 0;
+    /* No neighbour list (or a broken one) is not fatal here: every chunk
+     * then simply stays with this node, which is recorded as its holder. */
+
+    uint16_t transfer_id = radio_next_join_sequence();
+    if (transfer_id == RADIO_FILE_TRANSFER_ID_PULL)
+        transfer_id = 1;
+
+    uint8_t chunks_distributed = 0;
+
+    for (uint8_t chunk_index = 0; chunk_index < chunk_count; ++chunk_index)
+    {
+        uint32_t offset = (uint32_t)chunk_index * RADIO_FILE_CHUNK_SIZE;
+        uint16_t chunk_length = (uint16_t)(length - offset >
+                                             RADIO_FILE_CHUNK_SIZE
+                                             ? RADIO_FILE_CHUNK_SIZE
+                                             : length - offset);
+
+        memcpy(file_chunk_scratch, data + offset, chunk_length);
+        uint32_t chunk_crc = radio_crc32(file_chunk_scratch, chunk_length);
+
+        /* Ask every neighbour whether it can take this chunk, then give
+         * the verdicts a short window to come back. */
+        bool neighbor_answered[RADIO_NEIGHBOR_COUNT_MAX];
+        bool neighbor_accepted[RADIO_NEIGHBOR_COUNT_MAX];
+        memset(neighbor_answered, 0, sizeof(neighbor_answered));
+        memset(neighbor_accepted, 0, sizeof(neighbor_accepted));
+
+        uint8_t offer_targets = 0;
+
+        for (uint8_t i = 0; i < neighbor_count; ++i)
+        {
+            if (neighbors[i].global_address == global_address)
+                continue;
+
+            uint8_t offer_data[7u + RADIO_FILE_NAME_MAX];
+            radio_write_u16_be(offer_data, transfer_id);
+            radio_write_u16_be(&offer_data[2], chunk_index);
+            radio_write_u16_be(&offer_data[4], chunk_length);
+            offer_data[6] = (uint8_t)strlen(name);
+            memcpy(&offer_data[7], name, strlen(name));
+
+            radio_packet_t offer;
+            if (!radio_packet_create(&offer,
+                                     global_address,
+                                     neighbors[i].global_address,
+                                     RADIO_CMD_REQUEST_FILE_CHUNK,
+                                     0,
+                                     radio_next_join_sequence()) ||
+                !radio_packet_set_data(&offer,
+                                       offer_data,
+                                       (uint16_t)(7u + strlen(name))) ||
+                !radio_send_packet(radio,
+                                   &offer,
+                                   neighbors[i].local_address == 0
+                                       ? 0xFFFFu
+                                       : neighbors[i].local_address,
+                                   0))
+                continue;
+
+            ++offer_targets;
+        }
+
+        absolute_time_t deadline =
+            make_timeout_time_ms(RADIO_FILE_CHUNK_OFFER_TIMEOUT_MS);
+        uint8_t answered = 0;
+
+        while (!time_reached(deadline) && answered < offer_targets)
+        {
+            radio_packet_t response;
+            if (!radio_receive_packet(radio, &response))
+            {
+                sleep_ms(1);
+                continue;
+            }
+
+            if (response.command != RADIO_CMD_REQUEST_FILE_CHUNK ||
+                response.destination != global_address ||
+                response.length < 3u)
+                continue;
+
+            int neighbour_index = -1;
+            for (uint8_t i = 0; i < neighbor_count; ++i)
+                if (neighbors[i].global_address == response.source)
+                {
+                    neighbour_index = i;
+                    break;
+                }
+
+            if (neighbour_index < 0 || neighbor_answered[neighbour_index])
+                continue;
+
+            if (radio_read_u16_be_value(response.data) != transfer_id)
+                continue;
+
+            neighbor_answered[neighbour_index] = true;
+            ++answered;
+            neighbor_accepted[neighbour_index] =
+                response.data[2] == RADIO_FILE_CHUNK_VERDICT_ACCEPT;
+        }
+
+        /* Push the chunk to up to two accepting neighbours. */
+        uint8_t sent_to = 0;
+        for (uint8_t i = 0;
+             i < neighbor_count && sent_to < RADIO_FILE_HOLDERS_OFFERED_MAX;
+             ++i)
+        {
+            if (!neighbor_accepted[i] ||
+                neighbors[i].global_address == global_address)
+                continue;
+
+            uint32_t route[2] = { global_address,
+                                  neighbors[i].global_address };
+
+            bool delivered = file_send_chunk_fragments(radio,
+                                                       global_address,
+                                                       neighbors[i].global_address,
+                                                       route,
+                                                       2u,
+                                                       neighbors[i].local_address,
+                                                       transfer_id,
+                                                       radio_next_join_sequence(),
+                                                       file_chunk_scratch,
+                                                       chunk_length,
+                                                       chunk_crc);
+
+            if (delivered)
+            {
+                file_upload_chunk_holders[chunk_index]
+                    [file_upload_chunk_holder_counts[chunk_index]] =
+                    neighbors[i].global_address;
+                ++file_upload_chunk_holder_counts[chunk_index];
+                ++sent_to;
+            }
+        }
+
+        /* Nobody accepted, or the pushes failed: this node holds it. */
+        if (sent_to == 0u)
+        {
+            file_upload_chunk_holders[chunk_index][0] = global_address;
+            file_upload_chunk_holder_counts[chunk_index] = 1;
+        }
+        else
+            ++chunks_distributed;
+    }
+
+    /* --- the signed registry entry -----------------------------------------
+     * name:size:sha256:owner:holders:sig - the signature covers everything
+     * before the last colon, made with this node's private key. */
+    char holders_text[400];
+    size_t holders_used = 0;
+    holders_text[0] = '\0';
+    bool holders_overflow = false;
+
+    for (uint8_t chunk_index = 0;
+         chunk_index < chunk_count && !holders_overflow;
+         ++chunk_index)
+    {
+        if (holders_used > 0u)
+        {
+            holders_text[holders_used++] = ' ';
+            holders_text[holders_used] = '\0';
+        }
+
+        int written = snprintf(&holders_text[holders_used],
+                               sizeof(holders_text) - holders_used,
+                               "%u:",
+                               (unsigned)chunk_index);
+        if (written < 0 || (size_t)written >= sizeof(holders_text) - holders_used)
+        {
+            holders_overflow = true;
+            break;
+        }
+        holders_used += (size_t)written;
+
+        for (uint8_t h = 0;
+             h < file_upload_chunk_holder_counts[chunk_index] && !holders_overflow;
+             ++h)
+        {
+            if (h > 0u)
+            {
+                holders_text[holders_used++] = ',';
+                holders_text[holders_used] = '\0';
+            }
+
+            written = snprintf(&holders_text[holders_used],
+                               sizeof(holders_text) - holders_used,
+                               "%08lX",
+                               (unsigned long)
+                                   file_upload_chunk_holders[chunk_index][h]);
+            if (written < 0 || (size_t)written >= sizeof(holders_text) - holders_used)
+            {
+                holders_overflow = true;
+                break;
+            }
+            holders_used += (size_t)written;
+        }
+    }
+
+    if (holders_overflow)
+    {
+        if (status != NULL && status_size > 0)
+            snprintf(status, status_size, "internal error building the entry");
+        return false;
+    }
+
+    int written = snprintf(file_entry_scratch,
+                           sizeof(file_entry_scratch),
+                           "%s:%u:%s:%08lX:%s",
+                           name,
+                           (unsigned)length,
+                           file_digest_hex,
+                           (unsigned long)global_address,
+                           holders_text);
+    if (written < 0 || (size_t)written >= sizeof(file_entry_scratch))
+    {
+        if (status != NULL && status_size > 0)
+            snprintf(status, status_size, "the registry entry does not fit");
+        return false;
+    }
+    size_t prefix_length = (size_t)written;
+
+    uint8_t signature[RADIO_DH_SIGNATURE_SIZE];
+    if (!radio_rsa_sign_sha256((const uint8_t *)file_entry_scratch,
+                               prefix_length,
+                               private_rsa_exponent,
+                               rsa_modulus,
+                               signature))
+    {
+        if (status != NULL && status_size > 0)
+            snprintf(status, status_size, "could not sign the registry entry");
+        return false;
+    }
+
+    file_entry_scratch[prefix_length] = ':';
+    file_hex_from_bytes(signature,
+                        sizeof(signature),
+                        &file_entry_scratch[prefix_length + 1u]);
+    size_t entry_length = prefix_length + 1u + 2u * RADIO_DH_SIGNATURE_SIZE;
+
+    /* --- register it -------------------------------------------------------- */
+    if (!file_registry_add_entry(ftp, file_entry_scratch))
+    {
+        if (status != NULL && status_size > 0)
+            snprintf(status,
+                     status_size,
+                     "the file is stored here but the registry could not be updated");
+        return false;
+    }
+
+    /* --- announce it to the mesh (the relay wave) ---------------------------
+     * The exact fragmented, acknowledged send the public posts use. Marking
+     * our own (address, sequence) pair seen first stops an echo of the wave
+     * from coming back and restarting it. */
+    uint16_t announcement_sequence = radio_next_join_sequence();
+    file_relay_seen_mark(global_address, announcement_sequence);
+
+    uint8_t announced_to = 0;
+    uint8_t announce_targets = 0;
+
+    for (uint8_t i = 0; i < neighbor_count; ++i)
+    {
+        if (neighbors[i].global_address == global_address)
+            continue;
+
+        ++announce_targets;
+
+        uint32_t route[2] = { global_address,
+                              neighbors[i].global_address };
+
+        if (radio_send_fragmented_message(radio,
+                                          global_address,
+                                          neighbors[i].global_address,
+                                          route,
+                                          2u,
+                                          neighbors[i].local_address,
+                                          RADIO_CMD_RELAY_NEW_FILE,
+                                          announcement_sequence,
+                                          0,
+                                          (const uint8_t *)file_entry_scratch,
+                                          entry_length))
+            ++announced_to;
+    }
+
+    if (status != NULL && status_size > 0)
+        snprintf(status,
+                 status_size,
+                 "stored (%u bytes); %u of %u chunks went to neighbours; "
+                 "announced to %u of %u neighbours",
+                 (unsigned)length,
+                 (unsigned)chunks_distributed,
+                 (unsigned)chunk_count,
+                 (unsigned)announced_to,
+                 (unsigned)announce_targets);
+
+    printf("[FILE] Uploaded \"%s\" (%u bytes): %u chunks, announced to %u neighbours\n",
+           name,
+           (unsigned)length,
+           (unsigned)chunk_count,
+           (unsigned)announced_to);
+
+    return true;
+}
+
+/* --- the owner removes its file ---------------------------------------------- */
+
+bool File_Delete_From_Mesh(uint32_t global_address,
+                           const char *name,
+                           e32_t *radio,
+                           ftp_client_t *ftp)
+{
+    if (radio == NULL || ftp == NULL || global_address == 0 ||
+        !mesh_file_name_is_valid(name))
+        return false;
+
+    /* Only the owner may remove a file. An entry that does not verify is
+     * not trusted, so it does not block the removal either. */
+    file_registry_entry_t entry;
+    bool entry_found = file_registry_find(ftp, name, &entry);
+    if (entry_found && entry.owner != global_address)
+        return false;
+
+    /* The node's own whole copy (it may already be gone). */
+    char own_name[RADIO_FILE_OWN_NAME_MAX];
+    file_own_storage_name(own_name, sizeof(own_name), name);
+    (void)ftp_delete(ftp, own_name);
+
+    /* The registry entry. */
+    if (entry_found)
+        (void)file_registry_remove_entry(ftp, name, global_address);
+
+    /* The removal wave - the exact algorithm Relay_Node_Removal uses:
+     * one sequence for the whole wave, every neighbour gets it, failures
+     * are counted rather than fatal, and the wave terminates because each
+     * receiver marks (source, sequence) seen. */
+    neighbor_file_length = 0;
+    neighbor_file_overflow = false;
+    if (!ftp_download(ftp, "local_neighbors.txt", radio_neighbor_file_cb) ||
+        neighbor_file_overflow)
+    {
+        printf("[FILE] local_neighbors.txt download failed; "
+               "the removal was not announced\n");
+        return true; /* the local cleanup is done; an isolated node has no one to tell */
+    }
+
+    radio_neighbor_t neighbors[RADIO_NEIGHBOR_COUNT_MAX];
+    uint8_t neighbor_count = 0;
+    if (neighbor_file_length > 0 &&
+        !radio_parse_neighbor_file(neighbors, &neighbor_count))
+    {
+        printf("[FILE] No valid neighbors in local_neighbors.txt; "
+               "the removal was not announced\n");
+        return true;
+    }
+
+    uint16_t sequence = radio_next_join_sequence();
+    file_removal_seen_mark(global_address, sequence);
+
+    bool sent = true;
+    uint8_t name_length = (uint8_t)strlen(name);
+
+    for (uint8_t i = 0; i < neighbor_count; ++i)
+    {
+        if (neighbors[i].global_address == global_address)
+            continue;
+
+        uint8_t payload[1u + RADIO_FILE_NAME_MAX + 4u];
+        payload[0] = name_length;
+        memcpy(&payload[1], name, name_length);
+        radio_write_u32_be(&payload[1u + name_length], global_address);
+
+        radio_packet_t request;
+        if (!radio_packet_create(&request,
+                                 global_address,
+                                 neighbors[i].global_address,
+                                 RADIO_CMD_RELAY_REMOVE_FILE,
+                                 RADIO_FLAG_ACK_REQUEST,
+                                 sequence) ||
+            !radio_packet_set_data(&request,
+                                   payload,
+                                   (uint16_t)(1u + name_length + 4u)) ||
+            !radio_send_packet(radio,
+                               &request,
+                               neighbors[i].local_address == 0
+                                   ? 0xFFFFu
+                                   : neighbors[i].local_address,
+                               0))
+        {
+            printf("[FILE] Failed to send the removal of \"%s\" to %08lX\n",
+                   name,
+                   (unsigned long)neighbors[i].global_address);
+            sent = false;
+        }
+    }
+
+    printf("[FILE] Removed \"%s\": local copy deleted, wave %s\n",
+           name,
+           sent ? "sent" : "partially sent");
+
+    return sent;
+}
+
+/* --- receiving a chunk offer -------------------------------------------------- */
+
+bool Respond_To_Request_File_Chunk(uint32_t global_address,
+                                   e32_t *radio,
+                                   ftp_client_t *ftp,
+                                   const radio_packet_t *request)
+{
+    if (radio == NULL || ftp == NULL || request == NULL ||
+        request->command != RADIO_CMD_REQUEST_FILE_CHUNK ||
+        request->source == 0 ||
+        request->source == global_address ||
+        request->destination != global_address ||
+        request->length < 7u)
+        return false;
+
+    uint16_t transfer_id = radio_read_u16_be_value(request->data);
+    uint16_t chunk_index = radio_read_u16_be_value(&request->data[2]);
+    uint16_t chunk_size = radio_read_u16_be_value(&request->data[4]);
+    uint8_t name_length = request->data[6];
+
+    if (name_length == 0 || name_length > RADIO_FILE_NAME_MAX ||
+        request->length < (uint16_t)(7u + name_length) ||
+        chunk_index >= RADIO_FILE_CHUNK_COUNT_MAX ||
+        chunk_size == 0 || chunk_size > RADIO_FILE_CHUNK_SIZE)
+        return false;
+
+    char name[RADIO_FILE_NAME_MAX + 1u];
+    memcpy(name, &request->data[7], name_length);
+    name[name_length] = '\0';
+    if (!mesh_file_name_is_valid(name))
+        return false;
+
+    /* --- the storage rule, applied to the chunk we would take ------------- */
+    uint32_t free_bytes = 0;
+    bool has_room = mesh_storage_has_room(chunk_size, ftp, &free_bytes);
+
+    /* A free offer slot is part of accepting: without one the chunk could
+     * not be filed when it arrives, so the honest answer is "decline". */
+    file_chunk_offer_t *offer = NULL;
+    bool accept = has_room;
+    if (accept)
+    {
+        offer = file_chunk_offer_slot_free();
+        if (offer == NULL)
+            accept = false;
+    }
+
+    if (!has_room)
+        printf("[FILE] Offer from %08lX declined: %u bytes free, %u needed\n",
+               (unsigned long)request->source,
+               (unsigned)free_bytes,
+               (unsigned)(chunk_size + chunk_size / MESH_STORAGE_HEADROOM_PERCENT));
+
+    /* --- the verdict, on the same command ---------------------------------- */
+    uint8_t verdict_data[3u];
+    radio_write_u16_be(verdict_data, transfer_id);
+    verdict_data[2] = accept ? RADIO_FILE_CHUNK_VERDICT_ACCEPT
+                             : RADIO_FILE_CHUNK_VERDICT_DECLINE;
+
+    uint16_t next_hop_local_address = 0;
+    if (!radio_find_neighbor_local_address(ftp,
+                                           request->source,
+                                           &next_hop_local_address))
+    {
+        printf("[FILE] Chunk offer from unknown node %08lX\n",
+               (unsigned long)request->source);
+        return false;
+    }
+
+    radio_packet_t verdict;
+    if (!radio_packet_create(&verdict,
+                             global_address,
+                             request->source,
+                             RADIO_CMD_REQUEST_FILE_CHUNK,
+                             0,
+                             radio_next_join_sequence()) ||
+        !radio_packet_set_data(&verdict,
+                               verdict_data,
+                               sizeof(verdict_data)) ||
+        !radio_send_packet(radio,
+                           &verdict,
+                           next_hop_local_address,
+                           0))
+        return false;
+
+    if (accept && offer != NULL)
+    {
+        offer->active = true;
+        offer->source = request->source;
+        offer->transfer_id = transfer_id;
+        memcpy(offer->name, name, name_length + 1u);
+        offer->chunk_index = chunk_index;
+        offer->chunk_size = chunk_size;
+        offer->expires_at = make_timeout_time_ms(RADIO_FILE_OFFER_EXPIRY_MS);
+    }
+
+    return true;
+}
+
+/* --- receiving chunk data ------------------------------------------------------ */
+
+bool Respond_To_Send_File_Chunk(uint32_t global_address,
+                                e32_t *radio,
+                                ftp_client_t *ftp,
+                                const radio_packet_t *request)
+{
+    if (radio == NULL || ftp == NULL || request == NULL ||
+        request->command != RADIO_CMD_SEND_FILE_CHUNK ||
+        request->source == 0 ||
+        request->destination != global_address ||
+        (request->flags & RADIO_FLAG_FRAGMENT) == 0 ||
+        request->length <= RADIO_FILE_CHUNK_HEADER_SIZE)
+        return false;
+
+    uint16_t transfer_id = radio_read_u16_be_value(request->data);
+    uint16_t total = radio_read_u16_be_value(&request->data[2]);
+    uint16_t offset = radio_read_u16_be_value(&request->data[4]);
+    uint32_t crc = radio_read_u32_be(&request->data[6]);
+    uint16_t piece_length = (uint16_t)(request->length -
+                                       RADIO_FILE_CHUNK_HEADER_SIZE);
+
+    if (total == 0 || total > RADIO_FILE_CHUNK_SIZE ||
+        piece_length >
+            radio_route_payload_capacity(request->path_length) -
+            RADIO_FILE_CHUNK_HEADER_SIZE ||
+        offset >= total ||
+        (uint32_t)offset + piece_length > total)
+        return false;
+
+    /* The offer that made this chunk welcome. */
+    file_chunk_offer_t *offer = file_chunk_offer_find(request->source,
+                                                      transfer_id);
+    if (offer == NULL)
+    {
+        printf("[FILE] Chunk fragment from %08lX with no matching offer; "
+               "dropped\n",
+               (unsigned long)request->source);
+        return false;
+    }
+
+    if (total > offer->chunk_size)
+        return false;
+
+    /* One reassembly at a time: a second uploader pushing to this node
+     * while the first is mid-chunk is dropped rather than interleaved -
+     * the sender retries and then holds the chunk itself. */
+    if (file_chunk_upload_reassembly.received > 0u &&
+        (file_chunk_upload_reassembly.source != request->source ||
+         file_chunk_upload_reassembly.transfer_id != transfer_id))
+    {
+        printf("[FILE] Chunk from %08lX interleaved with another transfer; "
+               "dropped\n",
+               (unsigned long)request->source);
+        return false;
+    }
+
+    if (file_chunk_upload_reassembly.received == 0u)
+    {
+        file_chunk_upload_reassembly.source = request->source;
+        file_chunk_upload_reassembly.transfer_id = transfer_id;
+        file_chunk_upload_reassembly.chunk_index = offer->chunk_index;
+        file_chunk_upload_reassembly.total = total;
+        file_chunk_upload_reassembly.crc = crc;
+        file_chunk_upload_reassembly.received = 0u;
+    }
+    else if (file_chunk_upload_reassembly.total != total ||
+             file_chunk_upload_reassembly.crc != crc)
+        return false; /* a different chunk wearing the same keys */
+
+    /* A fragment already received? Acknowledge it again and stop. */
+    if (offset < file_chunk_upload_reassembly.received)
+    {
+        if (memcmp(&file_chunk_upload_reassembly.data[offset],
+                   &request->data[RADIO_FILE_CHUNK_HEADER_SIZE],
+                   piece_length) == 0)
+        {
+            (void)radio_send_fragment_ack(global_address,
+                                          radio,
+                                          ftp,
+                                          request,
+                                          offset);
+        }
+        return true;
+    }
+
+    if (offset != file_chunk_upload_reassembly.received)
+        return false; /* a gap: the sender's retries will refill it */
+
+    memcpy(&file_chunk_upload_reassembly.data[file_chunk_upload_reassembly.received],
+           &request->data[RADIO_FILE_CHUNK_HEADER_SIZE],
+           piece_length);
+    file_chunk_upload_reassembly.received += piece_length;
+
+    if (!radio_send_fragment_ack(global_address,
+                                 radio,
+                                 ftp,
+                                 request,
+                                 offset))
+        printf("[FILE] Could not acknowledge chunk fragment at offset %u\n",
+               (unsigned int)offset);
+
+    if (file_chunk_upload_reassembly.received <
+        file_chunk_upload_reassembly.total)
+        return true;
+
+    /* --- the whole chunk arrived: check it, then store it ------------------ */
+    if (radio_crc32(file_chunk_upload_reassembly.data,
+                    file_chunk_upload_reassembly.received) !=
+        file_chunk_upload_reassembly.crc)
+    {
+        printf("[FILE] Chunk from %08lX failed its CRC check\n",
+               (unsigned long)request->source);
+        file_chunk_upload_reassembly.received = 0u;
+        return false;
+    }
+
+    char chunk_name[RADIO_FILE_CHUNK_NAME_MAX];
+    file_chunk_storage_name(chunk_name,
+                            sizeof(chunk_name),
+                            offer->name,
+                            file_chunk_upload_reassembly.chunk_index);
+
+    uint16_t chunk_index = file_chunk_upload_reassembly.chunk_index;
+    bool stored = ftp_upload(ftp,
+                             chunk_name,
+                             file_chunk_upload_reassembly.data,
+                             file_chunk_upload_reassembly.received);
+
+    file_chunk_upload_reassembly.received = 0u;
+
+    /* The offer has done its job: free the slot so the next chunk from
+     * this uploader is filed under ITS index, not this one's. */
+    offer->active = false;
+
+    if (!stored)
+    {
+        /* The fragment ACKs already went out, so the sender believes the
+         * chunk arrived; say so loudly in the log. A requester pulling
+         * from this node will get no answer and fall to the next holder. */
+        printf("[FILE] Could not store chunk %u of \"%s\"\n",
+               (unsigned)chunk_index,
+               offer->name);
+    }
+
+    return stored;
+}
+
+/* --- answering a file-part request ------------------------------------------ */
+
+bool Respond_To_Request_File_Part(uint32_t global_address,
+                                  e32_t *radio,
+                                  ftp_client_t *ftp,
+                                  const radio_packet_t *request)
+{
+    if (radio == NULL || ftp == NULL || request == NULL ||
+        request->command != RADIO_CMD_REQUEST_FILE_PART ||
+        request->source == 0 ||
+        request->source == global_address ||
+        request->destination != global_address ||
+        request->length < 3u)
+        return false;
+
+    uint8_t name_length = request->data[0];
+    if (name_length == 0 || name_length > RADIO_FILE_NAME_MAX ||
+        request->length < (uint16_t)(1u + name_length + 2u))
+        return false;
+
+    char name[RADIO_FILE_NAME_MAX + 1u];
+    memcpy(name, &request->data[1], name_length);
+    name[name_length] = '\0';
+    if (!mesh_file_name_is_valid(name))
+        return false;
+
+    uint16_t chunk_index = radio_read_u16_be_value(&request->data[1u + name_length]);
+    if (chunk_index >= RADIO_FILE_CHUNK_COUNT_MAX)
+        return false;
+
+    /* Only a holder the registry trusts serves the chunk. */
+    file_registry_entry_t entry;
+    if (!file_registry_find(ftp, name, &entry))
+    {
+        printf("[FILE] Request for unknown/unsigned \"%s\" from %08lX; "
+               "ignored\n",
+               name,
+               (unsigned long)request->source);
+        return false;
+    }
+
+    /* This node must be listed as a holder of that chunk. */
+    bool listed = false;
+    const char *cursor = entry.holders_start;
+    while (cursor < entry.holders_end)
+    {
+        while (cursor < entry.holders_end && *cursor == ' ')
+            ++cursor;
+        if (cursor >= entry.holders_end)
+            break;
+
+        const char *group_end = cursor;
+        while (group_end < entry.holders_end && *group_end != ' ')
+            ++group_end;
+
+        const char *colon = memchr(cursor,
+                                   ':',
+                                   (size_t)(group_end - cursor));
+        if (colon != NULL)
+        {
+            uint32_t index;
+            if (file_parse_u32(cursor, (size_t)(colon - cursor), &index) &&
+                index == chunk_index)
+            {
+                const char *address = colon + 1;
+                while (address < group_end)
+                {
+                    const char *comma =
+                        memchr(address,
+                               ',',
+                               (size_t)(group_end - address));
+                    const char *address_end =
+                        comma != NULL ? comma : group_end;
+
+                    uint32_t holder;
+                    if (file_parse_hex_u32(address,
+                                           (size_t)(address_end - address),
+                                           &holder) &&
+                        holder == global_address)
+                        listed = true;
+
+                    if (comma == NULL)
+                        break;
+                    address = comma + 1;
+                }
+            }
+        }
+
+        cursor = group_end;
+    }
+
+    if (!listed)
+    {
+        printf("[FILE] %08lX asked for a chunk of \"%s\" it does not "
+               "hold; ignored\n",
+               (unsigned long)request->source,
+               name);
+        return false;
+    }
+
+    uint32_t offset = (uint32_t)chunk_index * RADIO_FILE_CHUNK_SIZE;
+    if (offset >= entry.size)
+        return false;
+
+    uint16_t chunk_length = (uint16_t)(entry.size - offset >
+                                         RADIO_FILE_CHUNK_SIZE
+                                         ? RADIO_FILE_CHUNK_SIZE
+                                         : entry.size - offset);
+
+    char chunk_name[RADIO_FILE_CHUNK_NAME_MAX];
+    file_chunk_storage_name(chunk_name, sizeof(chunk_name),
+                            name, chunk_index);
+
+    file_chunk_scratch_length = 0;
+    if (!ftp_download(ftp, chunk_name, file_chunk_read_cb) ||
+        file_chunk_scratch_length != chunk_length)
+    {
+        printf("[FILE] Chunk %u of \"%s\" is listed but missing; cannot "
+               "answer %08lX\n",
+               (unsigned)chunk_index,
+               name,
+               (unsigned long)request->source);
+        return false;
+    }
+
+    /* The answer travels the reverse of the route the request came on, so
+     * it hops back the same way it came. */
+    uint32_t route[RADIO_MAX_ROUTE_ADDRESSES];
+    uint8_t route_length = 0;
+    if (!Find_Shortest_Global_Route(global_address,
+                                    request->source,
+                                    ftp,
+                                    route,
+                                    &route_length) ||
+        route_length < 2u ||
+        route[route_length - 1u] != request->source)
+        return false;
+
+    uint16_t next_hop_local_address = 0;
+    if (!radio_find_neighbor_local_address(ftp,
+                                           route[1],
+                                           &next_hop_local_address))
+        return false;
+
+    return file_send_chunk_fragments(radio,
+                                     global_address,
+                                     request->source,
+                                     route,
+                                     route_length,
+                                     next_hop_local_address,
+                                     RADIO_FILE_TRANSFER_ID_PULL,
+                                     request->sequence,
+                                     file_chunk_scratch,
+                                     chunk_length,
+                                     radio_crc32(file_chunk_scratch,
+                                                 chunk_length));
+}
+
+/* --- the boot pull ------------------------------------------------------------ */
+
+/* -------------------------------------------------------------------------
+ * PULL THE FILE REGISTRY (join-sequence step 4c).
+ *
+ * The same exchange Request_Global_Connections performs: only the oldest
+ * neighbour is asked, its copy is the most complete one around, and the
+ * answer is reassembled one acknowledged fragment at a time. An empty
+ * registry is a valid answer (a zero-length transfer), and a failure is
+ * not fatal - the node boots with an empty registry and can pull again.
+ * ------------------------------------------------------------------------- */
+bool Request_Global_File_List(uint32_t global_address,
+                              e32_t *radio,
+                              ftp_client_t *ftp)
+{
+    if (radio == NULL || ftp == NULL || global_address == 0)
+        return false;
+
+    radio_neighbor_t oldest;
+    if (!radio_find_oldest_neighbor(global_address, &oldest, ftp))
+    {
+        printf("[FILE] No older neighbour found for the file list\n");
+        return false;
+    }
+
+    uint16_t sequence = radio_next_join_sequence();
+
+    radio_packet_t request;
+    if (!radio_packet_create(&request,
+                             global_address,
+                             oldest.global_address,
+                             RADIO_CMD_REQUEST_GLOBAL_FILE_LIST,
+                             RADIO_FLAG_ACK_REQUEST,
+                             sequence) ||
+        !radio_send_packet(radio, &request, oldest.local_address, 0))
+    {
+        printf("[FILE] Failed to request the file list from %08lX\n",
+               (unsigned long)oldest.global_address);
+        return false;
+    }
+
+    /* Reassemble one acknowledged fragment at a time. */
+    global_file_list_text_length = 0;
+    global_file_list_text_overflow = false;
+    global_file_list_text[0] = '\0';
+    absolute_time_t timeout =
+        make_timeout_time_ms(RADIO_FILE_LIST_RESPONSE_TIMEOUT_MS);
+    uint32_t expected_length = 0;
+    uint32_t expected_crc = 0;
+    bool acknowledged = false;
+    bool empty_answer = false;
+
+    while (!time_reached(timeout) &&
+           (!acknowledged ||
+            (!empty_answer &&
+             (expected_length == 0 ||
+              global_file_list_text_length != expected_length))))
+    {
+        radio_packet_t response;
+        if (radio_receive_packet(radio, &response))
+        {
+            if (radio_ack_matches(&response,
+                                  global_address,
+                                  oldest.global_address,
+                                  sequence))
+            {
+                acknowledged = true;
+            }
+            else if (response.command == RADIO_CMD_REQUEST_GLOBAL_FILE_LIST &&
+                     (response.flags & RADIO_FLAG_FRAGMENT) != 0 &&
+                     response.destination == global_address &&
+                     response.source == oldest.global_address &&
+                     response.length > RADIO_FILE_LIST_CHUNK_HEADER_SIZE &&
+                     response.length <=
+                         RADIO_FILE_LIST_CHUNK_HEADER_SIZE +
+                         RADIO_FILE_LIST_CHUNK_DATA_SIZE)
+            {
+                uint32_t total_length = radio_read_u16_be_value(response.data);
+                uint32_t offset = radio_read_u16_be_value(&response.data[2]);
+                uint32_t file_crc = radio_read_u32_be(&response.data[4]);
+                uint16_t chunk_length = (uint16_t)(response.length -
+                    RADIO_FILE_LIST_CHUNK_HEADER_SIZE);
+
+                /* An empty registry answers with one zero-length chunk:
+                 * total 0, offset 0, and one filler byte so the frame is
+                 * still longer than the header. */
+                bool empty_fragment =
+                    total_length == 0 &&
+                    chunk_length == 1 &&
+                    offset == 0;
+
+                bool valid_fragment =
+                    (total_length > 0 &&
+                     total_length <= sizeof(global_file_list_text) - 1u &&
+                     chunk_length <= RADIO_FILE_LIST_CHUNK_DATA_SIZE &&
+                     offset + chunk_length <= total_length &&
+                     (expected_length == 0 ||
+                      (expected_length == total_length &&
+                       expected_crc == file_crc))) ||
+                    empty_fragment;
+
+                bool new_fragment =
+                    valid_fragment &&
+                    !empty_fragment &&
+                    offset == global_file_list_text_length;
+                if (new_fragment)
+                {
+                    if (expected_length == 0)
+                    {
+                        expected_length = total_length;
+                        expected_crc = file_crc;
+                    }
+
+                    memcpy(&global_file_list_text[offset],
+                           &response.data[RADIO_FILE_LIST_CHUNK_HEADER_SIZE],
+                           chunk_length);
+                    global_file_list_text_length += chunk_length;
+                }
+
+                bool duplicate_fragment =
+                    valid_fragment &&
+                    !new_fragment &&
+                    !empty_fragment &&
+                    offset < global_file_list_text_length &&
+                    offset + chunk_length <= global_file_list_text_length &&
+                    memcmp(&global_file_list_text[offset],
+                           &response.data[RADIO_FILE_LIST_CHUNK_HEADER_SIZE],
+                           chunk_length) == 0;
+
+                if ((new_fragment || duplicate_fragment || empty_fragment) &&
+                    !radio_send_direct_ack(global_address,
+                                           oldest.global_address,
+                                           oldest.local_address,
+                                           response.sequence,
+                                           radio))
+                {
+                    printf("[FILE] Could not acknowledge a file-list "
+                           "fragment\n");
+                }
+
+                if (empty_fragment)
+                    empty_answer = true;
+            }
+        }
+
+        sleep_ms(1);
+    }
+
+    if (empty_answer)
+    {
+        /* The oldest neighbour has no registry yet: this node starts with
+         * an empty one, which is a legitimate state. */
+        printf("[FILE] The oldest neighbour has an empty file registry\n");
+        return true;
+    }
+
+    if (!acknowledged ||
+        expected_length == 0 ||
+        global_file_list_text_length != expected_length ||
+        radio_crc32((const uint8_t *)global_file_list_text,
+                    global_file_list_text_length) != expected_crc)
+    {
+        printf("[FILE] The file-list response or acknowledgement timed "
+               "out or was invalid\n");
+        return false;
+    }
+
+    global_file_list_text[global_file_list_text_length] = '\0';
+
+    /* Keep the answer: this node's own copy is what every later lookup,
+     * relay, and the website's list read, exactly like the connection
+     * graph's copy is kept after Request_Global_Connections. */
+    if (!ftp_upload(ftp,
+                    RADIO_GLOBAL_FILE_LIST_FILE,
+                    (uint8_t *)global_file_list_text,
+                    (uint32_t)global_file_list_text_length))
+    {
+        printf("[FILE] The file list was received but could not be kept\n");
+        return false;
+    }
+
+    printf("[FILE] Global file list received and kept (%u bytes)\n",
+           (unsigned)global_file_list_text_length);
+
+    return true;
+}
+
+/* --- answering a file-list request -------------------------------------------- */
+
+/* Serving side of the registry transfer. Paired with the reassembly loop
+ * above: same chunk header, same sizes, opposite direction - and the same
+ * shape as Respond_To_Global_Connections_Request. */
+bool Respond_To_Request_Global_File_List(uint32_t global_address,
+                                         e32_t *radio,
+                                         ftp_client_t *ftp,
+                                         const radio_packet_t *request)
+{
+    if (radio == NULL || ftp == NULL || request == NULL ||
+        request->command != RADIO_CMD_REQUEST_GLOBAL_FILE_LIST)
+        return false;
+
+    /* An empty or missing registry is a legitimate answer. */
+    if (!file_registry_download(ftp) || global_file_list_text_overflow)
+        global_file_list_text_length = 0;
+
+    uint16_t e32_destination = 0;
+    bool requester_found = false;
+    neighbor_file_length = 0;
+    neighbor_file_overflow = false;
+    if (!ftp_download(ftp, "local_neighbors.txt", radio_neighbor_file_cb) ||
+        neighbor_file_overflow)
+    {
+        printf("[FILE] local_neighbors.txt download failed\n");
+        return false;
+    }
+
+    {
+        radio_neighbor_t neighbors[RADIO_NEIGHBOR_COUNT_MAX];
+        uint8_t neighbor_count = 0;
+        if (radio_parse_neighbor_file(neighbors, &neighbor_count))
+        {
+            for (uint8_t i = 0; i < neighbor_count; ++i)
+            {
+                if (neighbors[i].global_address == request->source)
+                {
+                    e32_destination = neighbors[i].local_address;
+                    requester_found = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (!requester_found)
+    {
+        printf("[FILE] Requester is not present in local_neighbors.txt\n");
+        return false;
+    }
+
+    /* An empty registry answers with one zero-length chunk. */
+    if (global_file_list_text_length == 0)
+    {
+        uint8_t empty_chunk[RADIO_FILE_LIST_CHUNK_HEADER_SIZE + 1u];
+        radio_write_u16_be(empty_chunk, 0);
+        radio_write_u16_be(&empty_chunk[2], 0);
+        radio_write_u32_be(&empty_chunk[4], 0);
+        empty_chunk[RADIO_FILE_LIST_CHUNK_HEADER_SIZE] = 0;
+
+        uint16_t chunk_sequence = radio_next_join_sequence();
+        radio_packet_t response;
+        if (!radio_packet_create(&response,
+                                 global_address,
+                                 request->source,
+                                 RADIO_CMD_REQUEST_GLOBAL_FILE_LIST,
+                                 RADIO_FLAG_ACK_REQUEST | RADIO_FLAG_FRAGMENT,
+                                 chunk_sequence) ||
+            !radio_packet_set_data(&response,
+                                   empty_chunk,
+                                   sizeof(empty_chunk)))
+            return false;
+
+        bool chunk_acknowledged = false;
+        for (uint8_t attempt = 0;
+             attempt < 3u && !chunk_acknowledged;
+             ++attempt)
+        {
+            if (!radio_send_packet(radio, &response, e32_destination, 0))
+                continue;
+
+            chunk_acknowledged =
+                radio_wait_for_rsa_fragment_ack(radio,
+                                                global_address,
+                                                request->source,
+                                                chunk_sequence);
+        }
+
+        if (!chunk_acknowledged)
+        {
+            printf("[FILE] The empty file-list answer was not "
+                   "acknowledged\n");
+            return false;
+        }
+
+        return radio_send_request_ack(global_address, radio, request);
+    }
+
+    /* An existing registry is streamed back in 28-byte chunks, exactly
+     * like Respond_To_Global_Connections_Request streams the graph. */
+    uint32_t file_crc = radio_crc32((const uint8_t *)global_file_list_text,
+                                    global_file_list_text_length);
+    if (e32_destination == 0)
+        e32_destination = 0xFFFFu;
+
+    for (uint16_t offset = 0;
+         offset < global_file_list_text_length;
+         offset += RADIO_FILE_LIST_CHUNK_DATA_SIZE)
+    {
+        uint16_t remaining =
+            (uint16_t)(global_file_list_text_length - offset);
+        uint16_t chunk_length = (uint16_t)(remaining >
+                                           RADIO_FILE_LIST_CHUNK_DATA_SIZE
+                                               ? RADIO_FILE_LIST_CHUNK_DATA_SIZE
+                                               : remaining);
+        uint8_t response_data[RADIO_FILE_LIST_CHUNK_HEADER_SIZE +
+                              RADIO_FILE_LIST_CHUNK_DATA_SIZE];
+        radio_write_u16_be(response_data,
+                           (uint16_t)global_file_list_text_length);
+        radio_write_u16_be(&response_data[2], offset);
+        radio_write_u32_be(&response_data[4], file_crc);
+        memcpy(&response_data[RADIO_FILE_LIST_CHUNK_HEADER_SIZE],
+               &global_file_list_text[offset],
+               chunk_length);
+
+        uint16_t chunk_sequence = radio_next_join_sequence();
+        radio_packet_t response;
+        if (!radio_packet_create(&response,
+                                 global_address,
+                                 request->source,
+                                 RADIO_CMD_REQUEST_GLOBAL_FILE_LIST,
+                                 RADIO_FLAG_ACK_REQUEST | RADIO_FLAG_FRAGMENT,
+                                 chunk_sequence) ||
+            !radio_packet_set_data(&response,
+                                   response_data,
+                                   (uint16_t)(RADIO_FILE_LIST_CHUNK_HEADER_SIZE +
+                                              chunk_length)))
+        {
+            printf("[FILE] Failed to send a file-list chunk\n");
+            return false;
+        }
+
+        bool chunk_acknowledged = false;
+        for (uint8_t attempt = 0;
+             attempt < 3u && !chunk_acknowledged;
+             ++attempt)
+        {
+            if (!radio_send_packet(radio, &response, e32_destination, 0))
+                continue;
+
+            chunk_acknowledged =
+                radio_wait_for_rsa_fragment_ack(radio,
+                                                global_address,
+                                                request->source,
+                                                chunk_sequence);
+        }
+
+        if (!chunk_acknowledged)
+        {
+            printf("[FILE] File-list chunk at offset %u was not "
+                   "acknowledged\n",
+                   (unsigned int)offset);
+            return false;
+        }
+    }
+
+    return radio_send_request_ack(global_address, radio, request);
+}
+
+/* --- the new-file wave ---------------------------------------------------------- */
+
+/* The announcement handler is the public-message wave's exact machinery -
+ * fragment reassembly keyed by (source, sequence), per-fragment
+ * acknowledgements, duplicate-fragments re-acknowledged - with two extra
+ * duties: the entry's signature must verify before anything is learned
+ * from it, and the entry then goes into this node's registry and the wave
+ * continues to every neighbour except the sender. */
+bool Respond_To_Relay_New_File(uint32_t global_address,
+                               e32_t *radio,
+                               ftp_client_t *ftp,
+                               const radio_packet_t *request)
+{
+    if (radio == NULL || ftp == NULL || request == NULL ||
+        request->command != RADIO_CMD_RELAY_NEW_FILE ||
+        request->source == 0 ||
+        request->destination != global_address ||
+        (request->flags & RADIO_FLAG_FRAGMENT) == 0 ||
+        request->length == 0 ||
+        request->length > radio_route_payload_capacity(request->path_length))
+        return false;
+
+    uint32_t total_length = 0;
+    uint32_t offset = 0;
+    const uint8_t *piece = NULL;
+    uint32_t piece_length = 0;
+
+    if (!radio_read_message_fragment(request,
+                                     &total_length,
+                                     &offset,
+                                     &piece,
+                                     &piece_length) ||
+        piece_length == 0 ||
+        piece_length > radio_message_fragment_data_capacity(request->path_length))
+        return false;
+
+    /* A fragment already received (the sender's retry)? Acknowledge it
+     * again and stop - exactly like the public-message wave does. */
+    if (file_relay_reassembly.last_fragment_valid &&
+        file_relay_reassembly.source == request->source &&
+        file_relay_reassembly.sequence == request->sequence &&
+        offset == file_relay_reassembly.last_fragment_offset &&
+        piece_length == file_relay_reassembly.last_fragment_length &&
+        total_length == file_relay_reassembly.total &&
+        memcmp(&file_relay_reassembly.data[offset],
+               piece,
+               piece_length) == 0)
+    {
+        bool acked = radio_send_fragment_ack(global_address,
+                                             radio,
+                                             ftp,
+                                             request,
+                                             (uint16_t)offset);
+        if (file_relay_reassembly.complete)
+            (void)radio_send_message_completion_ack(global_address,
+                                                    radio,
+                                                    ftp,
+                                                    request);
+        return acked;
+    }
+
+    if (!file_relay_reassembly.active ||
+        file_relay_reassembly.source != request->source ||
+        file_relay_reassembly.sequence != request->sequence)
+    {
+        if (offset != 0)
+            return false;
+
+        file_relay_reassembly.source = request->source;
+        file_relay_reassembly.sequence = request->sequence;
+        file_relay_reassembly.received = 0u;
+        file_relay_reassembly.total = total_length;
+        file_relay_reassembly.last_fragment_valid = false;
+        file_relay_reassembly.complete = false;
+        file_relay_reassembly.active = true;
+    }
+
+    if (total_length != file_relay_reassembly.total)
+        return false;
+
+    if (offset != file_relay_reassembly.received)
+        return false; /* a gap: the sender's retries will fill it */
+
+    if (file_relay_reassembly.received + piece_length >
+        sizeof(file_relay_reassembly.data))
+    {
+        file_relay_reassembly.active = false;
+        return false;
+    }
+
+    memcpy(&file_relay_reassembly.data[file_relay_reassembly.received],
+           piece,
+           piece_length);
+    file_relay_reassembly.last_fragment_offset = (uint16_t)offset;
+    file_relay_reassembly.last_fragment_length = (uint16_t)piece_length;
+    file_relay_reassembly.last_fragment_valid = true;
+    file_relay_reassembly.received += piece_length;
+
+    if (!radio_send_fragment_ack(global_address,
+                                 radio,
+                                 ftp,
+                                 request,
+                                 (uint16_t)offset))
+        printf("[FILE] Could not acknowledge a file-announcement fragment "
+               "at offset %u\n",
+               (unsigned int)offset);
+
+    if (file_relay_reassembly.received < file_relay_reassembly.total)
+        return true;
+
+    file_relay_reassembly.active = false;
+    file_relay_reassembly.complete = true;
+
+    /* --- already heard? then this is an echo of the wave -------------------- */
+    if (file_relay_seen_match(request->source, request->sequence))
+        return true;
+
+    /* --- verify before learning --------------------------------------------- */
+    if (file_relay_reassembly.received + 1u > sizeof(file_entry_scratch))
+        return false;
+
+    memcpy(file_entry_scratch,
+           file_relay_reassembly.data,
+           file_relay_reassembly.received);
+    file_entry_scratch[file_relay_reassembly.received] = '\0';
+
+    file_registry_entry_t entry = {0};
+    if (!file_registry_parse_entry(file_entry_scratch, &entry) ||
+        !file_entry_signature_is_valid(&entry, ftp))
+    {
+        printf("[FILE] Announcement from %08lX did not verify; dropped\n",
+               (unsigned long)request->source);
+        return true; /* the fragments are acknowledged; the wave ends here */
+    }
+
+    /* --- record it, if the name is free here ----------------------------------
+     * First writer wins: a node that already registered this name keeps
+     * its own entry and its own chunks. */
+    if (!file_registry_name_exists(ftp, entry.name))
+    {
+        char entry_copy[RADIO_MESSAGE_MAX];
+        memcpy(entry_copy,
+               file_entry_scratch,
+               file_relay_reassembly.received);
+        entry_copy[file_relay_reassembly.received] = '\0';
+
+        /* The entry is only remembered once it is safely on the server:
+         * if this fails we leave the seen-cache untouched, so a later copy
+         * of the announcement gets another chance to be recorded (the same
+         * policy the public posts use). */
+        if (!file_registry_add_entry(ftp, entry_copy))
+        {
+            printf("[FILE] Could not record the announcement of \"%s\"\n",
+                   entry.name);
+            return false;
+        }
+    }
+
+    file_relay_seen_mark(request->source, request->sequence);
+
+    /* --- pass the wave on ------------------------------------------------------
+     * Exactly as the public-message wave does: the ORIGINAL announcer's
+     * identity and sequence are preserved on every hop, because the
+     * (source, sequence) seen-cache is what makes the wave cover the mesh
+     * exactly once instead of bouncing forever. */
+    bool neighbors_read =
+        ftp_download(ftp, "local_neighbors.txt", radio_neighbor_file_cb) &&
+        !neighbor_file_overflow;
+
+    radio_neighbor_t neighbors[RADIO_NEIGHBOR_COUNT_MAX];
+    uint8_t neighbor_count = 0;
+    if (neighbors_read && neighbor_file_length > 0)
+        radio_parse_neighbor_file(neighbors, &neighbor_count);
+
+    for (uint8_t i = 0; i < neighbor_count; ++i)
+    {
+        if (neighbors[i].global_address == global_address ||
+            neighbors[i].global_address == request->source)
+            continue;
+
+        uint32_t route[2] = { global_address,
+                              neighbors[i].global_address };
+
+        if (!radio_send_fragmented_message(radio,
+                                           request->source,
+                                           neighbors[i].global_address,
+                                           route,
+                                           2u,
+                                           neighbors[i].local_address,
+                                           RADIO_CMD_RELAY_NEW_FILE,
+                                           request->sequence,
+                                           0,
+                                           (const uint8_t *)file_entry_scratch,
+                                           (uint16_t)file_relay_reassembly.received))
+            return false;
+    }
+
+    return radio_send_message_completion_ack(global_address,
+                                             radio,
+                                             ftp,
+                                             request);
+}
+
+/* --- the removal wave ------------------------------------------------------------ */
+
+/* Mirror image of the new-file wave, with the exact algorithm Relay_Node_
+ * Removal / Respond_To_Node_Removal use: the sender counts neighbours,
+ * sends to each, the receiver acts and passes it on, and the (source,
+ * sequence) seen-cache is what makes the wave terminate. */
+bool Respond_To_Relay_Remove_File(uint32_t global_address,
+                                  e32_t *radio,
+                                  ftp_client_t *ftp,
+                                  const radio_packet_t *request)
+{
+    if (radio == NULL || ftp == NULL || request == NULL ||
+        request->command != RADIO_CMD_RELAY_REMOVE_FILE ||
+        request->source == 0 ||
+        request->source == global_address ||
+        request->destination != global_address ||
+        request->length < 1u + 1u + 4u)
+        return false;
+
+    uint8_t name_length = request->data[0];
+    if (name_length == 0 || name_length > RADIO_FILE_NAME_MAX ||
+        request->length < (uint16_t)(1u + name_length + 4u))
+        return false;
+
+    char name[RADIO_FILE_NAME_MAX + 1u];
+    memcpy(name, &request->data[1], name_length);
+    name[name_length] = '\0';
+    if (!mesh_file_name_is_valid(name))
+        return false;
+
+    uint32_t owner = radio_read_u32_be(&request->data[1u + name_length]);
+    if (owner == 0)
+        return false;
+
+    /* --- already heard? then this is an echo of the wave ---------------------- */
+    if (file_removal_seen_match(request->source, request->sequence))
+        return true;
+
+    /* --- act: drop the entry and every chunk copy ------------------------------
+     * Idempotent, like the removal wave itself: a node that never had the
+     * file simply has nothing to delete. */
+    file_registry_entry_t entry;
+    bool entry_found = file_registry_find(ftp, name, &entry);
+    if (entry_found && entry.owner != owner)
+    {
+        printf("[FILE] Removal of \"%s\" names owner %08lX but the entry "
+               "says %08lX; the entry is not removed\n",
+               name,
+               (unsigned long)owner,
+               (unsigned long)entry.owner);
+    }
+    else if (entry_found)
+    {
+        (void)file_registry_remove_entry(ftp, name, owner);
+    }
+
+    /* The chunk copies use the owner-independent storage name, so every
+     * node deletes what it may be holding under this name. */
+    char chunk_name[RADIO_FILE_CHUNK_NAME_MAX];
+    for (uint16_t index = 0; index < RADIO_FILE_CHUNK_COUNT_MAX; ++index)
+    {
+        file_chunk_storage_name(chunk_name,
+                                sizeof(chunk_name),
+                                name,
+                                index);
+        (void)ftp_delete(ftp, chunk_name);
+    }
+
+    file_removal_seen_mark(request->source, request->sequence);
+
+    /* --- pass the wave on ------------------------------------------------------ */
+    neighbor_file_length = 0;
+    neighbor_file_overflow = false;
+    if (!ftp_download(ftp, "local_neighbors.txt", radio_neighbor_file_cb) ||
+        neighbor_file_overflow)
+    {
+        printf("[FILE] local_neighbors.txt download failed; the removal "
+               "was not relayed\n");
+        return true; /* the local cleanup is done; an isolated node has no one to tell */
+    }
+
+    radio_neighbor_t neighbors[RADIO_NEIGHBOR_COUNT_MAX];
+    uint8_t neighbor_count = 0;
+    if (neighbor_file_length > 0 &&
+        !radio_parse_neighbor_file(neighbors, &neighbor_count))
+    {
+        printf("[FILE] No valid neighbors in local_neighbors.txt; the "
+               "removal was not relayed\n");
+        return true;
+    }
+
+    bool sent = true;
+
+    for (uint8_t i = 0; i < neighbor_count; ++i)
+    {
+        if (neighbors[i].global_address == global_address ||
+            neighbors[i].global_address == request->source)
+            continue;
+
+        uint8_t payload[1u + RADIO_FILE_NAME_MAX + 4u];
+        payload[0] = name_length;
+        memcpy(&payload[1], name, name_length);
+        radio_write_u32_be(&payload[1u + name_length], owner);
+
+        /* The ORIGINAL remover's identity and the wave's sequence are
+         * preserved on every hop: that is what makes the (source,
+         * sequence) seen-cache terminate the wave, exactly as the
+         * node-removal wave does. */
+        radio_packet_t request_packet;
+        if (!radio_packet_create(&request_packet,
+                                 request->source,
+                                 neighbors[i].global_address,
+                                 RADIO_CMD_RELAY_REMOVE_FILE,
+                                 RADIO_FLAG_ACK_REQUEST,
+                                 request->sequence) ||
+            !radio_packet_set_data(&request_packet,
+                                   payload,
+                                   (uint16_t)(1u + name_length + 4u)) ||
+            !radio_send_packet(radio,
+                               &request_packet,
+                               neighbors[i].local_address == 0
+                                   ? 0xFFFFu
+                                   : neighbors[i].local_address,
+                               0))
+        {
+            printf("[FILE] Failed to relay the removal of \"%s\" to %08lX\n",
+                   name,
+                   (unsigned long)neighbors[i].global_address);
+            sent = false;
+        }
+    }
+
+    return sent;
 }

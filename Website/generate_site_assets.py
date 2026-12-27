@@ -126,7 +126,7 @@ def main():
     out.write("};\n\n")
     out.write("#define SITE_ASSET_COUNT (sizeof(site_asset_table) / sizeof(site_asset_t))\n\n")
     out.write(
-        "/* Linear scan over seven entries: cheaper to read than a hash, and the table is\n"
+        "/* Linear scan over the entries: cheaper to read than a hash, and the table is\n"
         " * tiny and fixed at compile time. */\n"
         "const site_asset_t *site_find_asset(const char *path)\n"
         "{\n"

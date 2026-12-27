@@ -160,6 +160,64 @@ typedef enum
     RADIO_CMD_REQUEST_VIRTUAL_PORT_ACCESS = 0xB5,
     RADIO_CMD_SEND_VP_DATA               = 0xB6,
 
+    /* --- THE FILE VAULT: files split into chunks and spread over the mesh
+     *
+     * A file is larger than one radio frame, so an uploading node cuts it
+     * into chunks (RADIO_FILE_CHUNK_SIZE bytes) and distributes them over
+     * the nodes that agree to hold them. Who holds which chunk is recorded
+     * in global_file_list.txt, one signed entry per file:
+     *
+     *     name:size:sha256_of_file:owner:chunk_holders:owner_signature
+     *
+     * where chunk_holders is "<index>:<addr>,<addr> <index>:<addr> ...".
+     * The signature is an RSA-SHA256 signature by the OWNER's private key
+     * over everything before it, so a node that reads the list can prove
+     * the entry is genuine before trusting it (Security_Audit: the list
+     * must not be forgeable by a malicious node). No key material is ever
+     * written by any of these commands - signatures and public moduli only.
+     *
+     * REQUEST_FILE_CHUNK is the ask AND the answer on one command number:
+     * the uploader offers one chunk to each neighbour in radio range
+     * ("can you take a chunk of my file?"); the neighbour answers with the
+     * same command carrying a verdict byte, after checking it has room
+     * (the 10% storage-headroom rule). Only direct neighbours are asked,
+     * because only they can be handed the chunk data; the file spreads
+     * wider through the list and REQUEST_FILE_PART pulls.
+     *
+     * SEND_FILE_CHUNK carries the chunk data itself, in acknowledged
+     * fragments exactly like the connection-list and message transfers:
+     * [transfer_id:u16][total:u16][offset:u16][crc32:u32][data]. It is
+     * used both when the uploader pushes a chunk to an accepting neighbour
+     * and when a holder answers a REQUEST_FILE_PART pull (along the
+     * reverse route, so it may cross several hops).
+     *
+     * REQUEST_GLOBAL_FILE_LIST is the boot-time pull: a node that has no
+     * list yet asks the OLDEST neighbour (the one that joined first, so it
+     * has the most complete registry) for global_file_list.txt and
+     * reassembles it in CRC-protected fragments - the same exchange the
+     * global connection graph uses. The ask and the fragments share the
+     * command number; the fragments carry RADIO_FLAG_FRAGMENT.
+     *
+     * RELAY_NEW_FILE announces "this file was added" as a wave, using the
+     * exact relay algorithm of the other relay commands (send to every
+     * neighbour, each one records the entry and passes it on, a seen-cache
+     * stops the echo). RELAY_REMOVE_FILE is the same wave for "this file
+     * was removed": every node deletes the entry and any chunks it stored
+     * for that name. Both carry the full registry entry (added) or just
+     * the file name (removed).
+     *
+     * REQUEST_FILE_PART is "send me chunk <i> of file <name>": the
+     * requester searches its list, ranks the holders by hop distance
+     * (Find_Shortest_Global_Route) and asks the CLOSEST one, falling back
+     * to the next-closest on failure. The holder answers with
+     * SEND_FILE_CHUNK along the reverse route. */
+    RADIO_CMD_REQUEST_FILE_CHUNK      = 0xB7,
+    RADIO_CMD_SEND_FILE_CHUNK         = 0xB8,
+    RADIO_CMD_REQUEST_GLOBAL_FILE_LIST = 0xB9,
+    RADIO_CMD_RELAY_NEW_FILE          = 0xBA,
+    RADIO_CMD_REQUEST_FILE_PART       = 0xBB,
+    RADIO_CMD_RELAY_REMOVE_FILE       = 0xBC,
+
     /* (the duplicated tail of the original enum has been folded into the
      * groups above - the numeric values are unchanged) */
 } radio_command_t;

@@ -22,6 +22,8 @@
 #define SITE_ACTIONS_H
 
 #include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -77,6 +79,44 @@ bool site_action_bewitch_request(const char *target, const char *password);
 bool site_action_bewitch_command(const char *target, const char *command);
 const char *site_action_bewitch_status(void);
 const char *site_action_bewitch_peers(void);
+
+/* --- Archive (the file vault) ---------------------------------------------
+ * Files live on the mesh: an upload is split into chunks and spread over
+ * the nodes that accept them, a signed registry (global_file_list.txt) says
+ * who holds which chunk, and a download is pulled back from the closest
+ * holders and checked against the registry's SHA-256 before it is served.
+ *
+ * Upload: the browser sends the file in base64 pieces, because one HTTP
+ * request only carries so much. begin opens the staging window (the size
+ * it declares is checked when the file is finished), data appends one
+ * piece, finish queues the assembled file for Core 1 to push into the
+ * mesh. status is polled to learn what happened; the string it returns is
+ * owned by mesh_network_v1.c and stays valid until the next action.
+ *
+ * Download: download_start pulls the file from the mesh into a buffer
+ * (chunk by chunk, closest holder first); status is polled until it says
+ * complete; download_data then hands the site the bytes to serve, and the
+ * site streams them to the browser as an attachment.
+ *
+ * Delete: file_delete queues the removal - the registry entry goes, every
+ * stored chunk copy goes, and the mesh is told by wave. The list refresh
+ * shows the result.
+ *
+ * Every function returns false when the node is busy or the input is
+ * unusable. File names are limited to the vault's rule (1..24 characters,
+ * letters, digits, '.', '_' and '-', starting with a letter or digit).
+ */
+bool site_action_file_upload_begin(const char *name, uint32_t size);
+bool site_action_file_upload_data(const char *name, const char *data);
+bool site_action_file_upload_finish(const char *name);
+const char *site_action_file_upload_status(void);
+
+bool site_action_file_download_start(const char *name);
+const char *site_action_file_download_status(void);
+const uint8_t *site_action_file_download_data(const char *name,
+                                              uint32_t *length);
+
+bool site_action_file_delete(const char *name);
 
 #ifdef __cplusplus
 }

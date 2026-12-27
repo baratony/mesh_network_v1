@@ -43,7 +43,9 @@ extern "C" {
  * The short store holds numbers and addresses, which never need more. */
 #define SITE_STATS_NAME_MAX 32
 #define SITE_STATS_TEXT_MAX 2048
-#define SITE_STATS_TEXT_COUNT 4
+/* The four ledger texts (discussion, letters, neighbours, neighbours-HTML)
+ * plus the file registry list the Archive page shows. */
+#define SITE_STATS_TEXT_COUNT 5
 #define SITE_STATS_VALUE_MAX 64
 #define SITE_STATS_VALUE_COUNT 12
 
