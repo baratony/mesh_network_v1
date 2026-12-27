@@ -9,6 +9,7 @@
 #include "pico/stdlib.h"
 #include "hardware/spi.h"
 #include "hardware/gpio.h"
+#include "pico/unique_id.h"
 
 static ethernet_w5500_config_t w5500_config;
 
@@ -94,8 +95,33 @@ bool init_w5500(const ethernet_w5500_config_t *config)
         while (1) tight_loop_contents();
     }
 
+    /* SECURITY (Security_Audit finding 17): every node used to ship the
+     * SAME hard-coded MAC, which made device impersonation on the LAN
+     * trivial (anyone could answer ARP for a node's IP) and made two nodes
+     * on one network fight over the address. The MAC is now locally
+     * administered (02:x...) and derived from this chip's unique ID, so
+     * every node has a distinct, stable hardware identity. The IP stays
+     * static because the pages and tools address the nodes by it - see the
+     * audit for the recommended network-side follow-ups. */
+    pico_unique_board_id_t board_id;
+    pico_get_unique_board_id(&board_id);
+
+    uint8_t derived_mac[6] = {0x02, 0x00, 0x00, 0x00, 0x00, 0x00};
+    uint32_t hash = 2166136261u;
+    for (size_t i = 0; i < PICO_UNIQUE_BOARD_ID_SIZE_BYTES; ++i)
+    {
+        hash = (hash ^ board_id.id[i]) * 16777619u;
+    }
+    /* Spread the hash over the five variable MAC bytes. */
+    for (size_t i = 0; i < 5; ++i)
+    {
+        hash = hash * 16777619u ^ (hash >> 13);
+        derived_mac[i + 1] = (uint8_t)hash;
+    }
+
     wiz_NetInfo netinfo = {
-        .mac = {0x00, 0x08, 0xDC, 0x11, 0x22, 0x34},
+        .mac = {derived_mac[0], derived_mac[1], derived_mac[2],
+                derived_mac[3], derived_mac[4], derived_mac[5]},
         .ip = {192, 168, 12, 200},
         .sn = {255, 255, 255, 0},
         .gw = {192, 168, 12, 1},

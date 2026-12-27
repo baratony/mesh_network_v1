@@ -1,0 +1,36 @@
+# bootstrap_keys.txt -- the mesh's trust anchor for RSA public keys.
+#
+# Upload this file to the FTP server (or the node's microSD card) under the
+# name bootstrap_keys.txt. It pins every node's 2048-bit RSA public key to
+# its global address, so the key ledger (global_rsa_key_list.txt) - which
+# authenticates EVERY signature in the mesh - can no longer be poisoned by
+# a radio attacker announcing a forged key under a victim's address
+# (Security_Audit finding 03).
+#
+# One row per trusted node:
+#
+#     GLOBALADDRESS,MODULUS_HEX
+#
+#   - GLOBALADDRESS: eight hex digits (e.g. 000A1B2C)
+#   - MODULUS_HEX:   the node's 2048-bit modulus as 512 hex characters,
+#                    big-endian, exactly as stored in the ledger rows.
+#
+# Behaviour (see radio.c):
+#   - file absent  -> permissive mode: any announced key is stored (the old
+#                     behaviour) and every node prints a warning once;
+#   - file present -> a key row is stored ONLY when its address is listed
+#                     here AND its modulus matches byte for byte. Unpinned
+#                     or mismatched announcements are refused, and a node
+#                     whose announced key differs from its pin triggers a
+#                     loud "possible key substitution" warning.
+#
+# How to collect the rows: read global_rsa_key_list.txt from the server -
+# each 260-byte row is 4 bytes of address followed by the 256-byte modulus -
+# and write one pinned row per node. Re-provision this file whenever a node
+# legitimately regenerates its key pair.
+#
+# Comments (lines starting with #) and blank lines are ignored.
+# At most 16 rows are parsed.
+#
+# Example (placeholder values):
+# 000A1B2C,8000000000000000...512 hex digits...0000000000000001

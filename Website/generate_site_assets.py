@@ -19,12 +19,19 @@ WEBSITE_DIR = os.path.dirname(os.path.abspath(__file__))
 SERVED = [
     "index.html",
     "Discussion_Hall/Discussion_Hall.html",
-    "Discussion_Hall/current_discussion.txt",
     "Post_Office/Post_Office.html",
-    "Post_Office/private_mesagges.txt",
     "Bewitch/Bewitch.html",
     "Kings_Court/Kings_Court.html",
 ]
+
+# SECURITY (Security_Audit finding 18): the two ledger files below used to
+# be baked into site_assets.c as compiled-in fallbacks. Any real content
+# they held would ship inside every device's flash and be served by nodes
+# whose snapshot had not loaded yet. They are no longer part of the image:
+# when the live snapshot is missing, site_server.c serves an empty record
+# instead.
+#   Discussion_Hall/current_discussion.txt
+#   Post_Office/private_mesagges.txt
 
 CONTENT_TYPES = {
     ".html": "text/html; charset=utf-8",

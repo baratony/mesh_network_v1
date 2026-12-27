@@ -866,16 +866,6 @@ static const char site_discussion_hall_html_body[] =
 
 static const char site_discussion_hall_html_name[] = "Website/Discussion_Hall/Discussion_Hall.html";
 
-/* Website/Discussion_Hall/current_discussion.txt */
-static const char site_current_discussion_txt_body[] =
-    "john: hello!\n"
-    "alice: Hi!\n"
-    "john: How are you?\n"
-    "alice: I'm good, thanks!\n"
-    ;
-
-static const char site_current_discussion_txt_name[] = "Website/Discussion_Hall/current_discussion.txt";
-
 /* Website/Post_Office/Post_Office.html */
 static const char site_post_office_html_body[] =
     "<!DOCTYPE html>\n"
@@ -1685,15 +1675,6 @@ static const char site_post_office_html_body[] =
     ;
 
 static const char site_post_office_html_name[] = "Website/Post_Office/Post_Office.html";
-
-/* Website/Post_Office/private_mesagges.txt */
-static const char site_private_mesagges_txt_body[] =
-    "john: hello!\n"
-    "casterline: huh\n"
-    "linda: Hi im linda!\n"
-    ;
-
-static const char site_private_mesagges_txt_name[] = "Website/Post_Office/private_mesagges.txt";
 
 /* Website/Bewitch/Bewitch.html */
 static const char site_bewitch_html_body[] =
@@ -2858,9 +2839,7 @@ static const site_asset_t site_asset_table[] = {
     { "/", site_index_html_name, site_index_html_body, sizeof(site_index_html_body) - 1u, "text/html; charset=utf-8" },
     { "/index.html", site_index_html_name, site_index_html_body, sizeof(site_index_html_body) - 1u, "text/html; charset=utf-8" },
     { "/Discussion_Hall/Discussion_Hall.html", site_discussion_hall_html_name, site_discussion_hall_html_body, sizeof(site_discussion_hall_html_body) - 1u, "text/html; charset=utf-8" },
-    { "/Discussion_Hall/current_discussion.txt", site_current_discussion_txt_name, site_current_discussion_txt_body, sizeof(site_current_discussion_txt_body) - 1u, "text/plain; charset=utf-8" },
     { "/Post_Office/Post_Office.html", site_post_office_html_name, site_post_office_html_body, sizeof(site_post_office_html_body) - 1u, "text/html; charset=utf-8" },
-    { "/Post_Office/private_mesagges.txt", site_private_mesagges_txt_name, site_private_mesagges_txt_body, sizeof(site_private_mesagges_txt_body) - 1u, "text/plain; charset=utf-8" },
     { "/Bewitch/Bewitch.html", site_bewitch_html_name, site_bewitch_html_body, sizeof(site_bewitch_html_body) - 1u, "text/html; charset=utf-8" },
     { "/Kings_Court/Kings_Court.html", site_kings_court_html_name, site_kings_court_html_body, sizeof(site_kings_court_html_body) - 1u, "text/html; charset=utf-8" },
 };

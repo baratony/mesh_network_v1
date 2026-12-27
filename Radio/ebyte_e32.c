@@ -198,9 +198,11 @@ int e32_receive(
  * which is why the mesh layer above has to carry its own 32-bit destination
  * inside the payload.
  *
- * WARNING: packet[] is a fixed 512-byte buffer and length is not checked, so
- * a caller passing more than 509 bytes overflows it. RADIO_MAX_PACKET_SIZE is
- * chosen to stay under that limit. */
+ * The 3-byte prefix plus the payload must fit the 512-byte scratch buffer;
+ * anything larger is refused instead of overflowing the stack (hardened per
+ * Security_Audit finding 20a - RADIO_MAX_PACKET_SIZE was always chosen to
+ * stay under the limit, but the guard makes that a fact instead of a hope).
+ */
 void e32_send_fixed(
     e32_t *dev,
     uint16_t address,
@@ -209,6 +211,8 @@ void e32_send_fixed(
     uint16_t length
 )
 {
+    if (data == NULL || (uint32_t)length + 3u > sizeof(uint8_t[512]))
+        return;
 
     uint8_t packet[512];
 

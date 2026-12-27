@@ -11,6 +11,17 @@
 #include "site_actions.h"
 #include "site_stats.h"
 
+/* SECURITY (Security_Audit findings 09/10): the admin surface can be put
+ * behind a shared secret. Copy Website/site_secret.h.example to
+ * Website/site_secret.h (git-ignored) and define SITE_ACTION_TOKEN to
+ * require ?token=... (or an X-Mesh-Token header) on the sensitive
+ * endpoints: the private letters, the neighbour map, and every action that
+ * changes state or starts a bewitch session. Without that file the server
+ * behaves exactly as before, so existing deployments keep working. */
+#if __has_include("site_secret.h")
+#include "site_secret.h"
+#endif
+
 #include "socket.h"
 #include "wizchip_conf.h"
 
@@ -156,7 +167,12 @@ static int site_send_all(const char *data, size_t length)
 }
 
 /* Send a status line and nothing else: used for unknown paths and for the
- * empty replies an unimplemented action produces. */
+ * empty replies an unimplemented action produces.
+ *
+ * SECURITY/robustness (Security_Audit finding 20d): the header and the body
+ * are sent separately with the true body length, so a long body can never
+ * be silently truncated while the header still promises its full length
+ * (which desynchronises the keep-alive connection). */
 static void site_send_status(int code, const char *body)
 {
     const char *reason;
@@ -167,6 +183,8 @@ static void site_send_status(int code, const char *body)
         reason = "Accepted";
     else if (code == 400)
         reason = "Bad Request";
+    else if (code == 403)
+        reason = "Forbidden";
     else if (code == 409)
         reason = "Conflict";
     else if (code == 404)
@@ -174,27 +192,26 @@ static void site_send_status(int code, const char *body)
     else
         reason = "Error";
 
-    char header[256];
+    char header[192];
 
-    int length = snprintf(header, sizeof(header),
+    int header_length = snprintf(header, sizeof(header),
                           "HTTP/1.1 %d %s\r\n"
                           "Content-Type: text/plain; charset=utf-8\r\n"
                           "Content-Length: %u\r\n"
                           "Connection: keep-alive\r\n"
-                          "\r\n"
-                          "%s",
+                          "\r\n",
                           code,
                           reason,
-                          (unsigned)(body ? strlen(body) : 0u),
-                          body ? body : "");
+                          (unsigned)(body ? strlen(body) : 0u));
 
-    if (length < 0)
+    if (header_length < 0 || (size_t)header_length >= sizeof(header))
         return;
 
-    if ((size_t)length >= sizeof(header))
-        length = (int)sizeof(header) - 1;
+    if (site_send_all(header, (size_t)header_length) < 0)
+        return;
 
-    site_send_all(header, (size_t)length);
+    if (body != NULL && body[0] != '\0')
+        (void)site_send_all(body, strlen(body));
 }
 
 /* Serve one document from the asset table: headers first, then the bytes in
@@ -360,11 +377,25 @@ static int site_decode_arg(const char *query,
     if (snprintf(key, sizeof(key), "%s=", name) >= (int)sizeof(key))
         return 0;
 
-    const char *at = strstr(query, key);
+    /* SECURITY/robustness (Security_Audit finding 20c): a parameter only
+     * counts at the start of the query or directly after a '&'. The old
+     * bare strstr() would happily match "message=" hidden inside another
+     * parameter's VALUE (e.g. ?note=message=evil), letting a crafted
+     * request steer a handler with an argument nobody typed. */
+    size_t key_length = strlen(key);
+    const char *at = query;
+
+    while ((at = strstr(at, key)) != NULL)
+    {
+        if (at == query || at[-1] == '&')
+            break;
+        at += 1;
+    }
+
     if (at == NULL)
         return 0;
 
-    at += strlen(key);
+    at += key_length;
 
     size_t written = 0;
 
@@ -535,6 +566,116 @@ static void site_send_rendered(const site_asset_t *asset)
 }
 
 /* --------------------------------------------------------------------------
+ * The admin token (Security_Audit findings 09/10)
+ *
+ * When Website/site_secret.h defines SITE_ACTION_TOKEN, the sensitive
+ * endpoints below refuse requests that do not carry the same secret, as
+ * either ?token=... or an "X-Mesh-Token:" header. The comparison is
+ * constant-time in length and content. When no token is configured every
+ * check passes, so deployments that have not provisioned one behave
+ * exactly as before.
+ * -------------------------------------------------------------------------- */
+
+/* Constant-time-ish comparison of one candidate against the secret. */
+static bool site_token_matches(const char *token)
+{
+#ifdef SITE_ACTION_TOKEN
+    size_t expected = sizeof(SITE_ACTION_TOKEN) - 1u;
+
+    if (token == NULL || strlen(token) != expected)
+        return false;
+
+    unsigned char difference = 0u;
+    for (size_t i = 0u; i < expected; ++i)
+        difference |= (unsigned char)token[i] ^ (unsigned char)SITE_ACTION_TOKEN[i];
+
+    return difference == 0u;
+#else
+    (void)token;
+    return false; /* unreachable: callers gate on SITE_ACTION_TOKEN first */
+#endif
+}
+
+/* Does this request carry the configured token? Query parameter first,
+ * then the header form. */
+static bool site_request_carries_token(const char *query)
+{
+#ifdef SITE_ACTION_TOKEN
+    char token[SITE_QUERY_ARG_MAX];
+
+    if (site_decode_arg(query, "token", token, sizeof(token)) &&
+        site_token_matches(token))
+        return true;
+
+    const char *header = strstr(request_buffer, "X-Mesh-Token:");
+    if (header != NULL)
+    {
+        char candidate[128];
+        const char *cursor = header + sizeof("X-Mesh-Token") - 1u;
+        size_t written = 0u;
+
+        while (*cursor == ' ' || *cursor == '\t')
+            ++cursor;
+
+        while (written + 1u < sizeof(candidate) &&
+               *cursor != '\r' && *cursor != '\n' && *cursor != '\0')
+            candidate[written++] = *cursor++;
+        candidate[written] = '\0';
+
+        return site_token_matches(candidate);
+    }
+
+    return false;
+#else
+    (void)query;
+    return true; /* no token configured: everything is allowed */
+#endif
+}
+
+/* The two ledger pages that hold this node's private data. */
+static bool site_is_sensitive_path(const char *path)
+{
+    static const char *const sensitive_paths[] = {
+        "/Post_Office/private_mesagges.txt",
+        "/local_neighbors.txt",
+    };
+
+    for (size_t i = 0u;
+         i < sizeof(sensitive_paths) / sizeof(sensitive_paths[0]);
+         ++i)
+    {
+        if (strcmp(path, sensitive_paths[i]) == 0)
+            return true;
+    }
+
+    return false;
+}
+
+/* The actions that change state or can be abused to harass the mesh. */
+static bool site_is_sensitive_action(const char *action)
+{
+    static const char *const sensitive_actions[] = {
+        "post_send",
+        "discussion_send",
+        "node_reset",
+        "keys_regenerate",
+        "bewitch_request",
+        "bewitch_command",
+        "node_test_start",
+    };
+
+    for (size_t i = 0u;
+         i < sizeof(sensitive_actions) / sizeof(sensitive_actions[0]);
+         ++i)
+    {
+        if (strcmp(action, sensitive_actions[i]) == 0)
+            return true;
+    }
+
+    return false;
+}
+
+/* --------------------------------------------------------------------------
  * The request line
  *
  * A browser sends "GET /path HTTP/1.1", but the W5500's LISTEN mode can hand
@@ -565,7 +706,25 @@ static void site_dispatch(void)
         path[copied++] = *cursor++;
 
     path[copied] = '\0';
-    printf("[HTTP] request target: %s\n", path);
+
+    /* SECURITY (Security_Audit finding 11): the bewitch password rides in
+     * the query string, so the console must never echo it. Copy the target
+     * and mask every password= value before printing. */
+    char redacted_target[256];
+    snprintf(redacted_target, sizeof(redacted_target), "%s", path);
+    for (char *at = strstr(redacted_target, "password=");
+         at != NULL;
+         )
+    {
+        char *cursor = at + sizeof("password=") - 1u;
+        while (*cursor != '\0' && *cursor != '&')
+        {
+            *cursor = '*';
+            ++cursor;
+        }
+        at = cursor;
+    }
+    printf("[HTTP] request target: %s\n", redacted_target);
 
     /* A bare "/" or an empty path is the home page. */
     if (path[0] == '\0' || strcmp(path, "/") == 0)
@@ -603,6 +762,17 @@ static void site_dispatch(void)
     {
         if (strcmp(site_ledger_pages[i].url, path) != 0)
             continue;
+
+        /* SECURITY (Security_Audit finding 10): the private letters and
+         * the neighbour map are the node's most sensitive files; when a
+         * SITE_ACTION_TOKEN is configured they are only served with it. */
+        if (site_is_sensitive_path(path) &&
+            !site_request_carries_token(query))
+        {
+            printf("[HTTP] 403 %s (no admin token)\n", path);
+            site_send_status(403, "This endpoint requires the admin token.");
+            return;
+        }
 
         size_t body_length = 0;
         const uint8_t *body = site_stats_get(site_ledger_pages[i].file_name, &body_length);
@@ -650,6 +820,18 @@ static void site_dispatch(void)
     }
 
     const char *action = path + 8;
+
+    /* SECURITY (Security_Audit finding 09): when a SITE_ACTION_TOKEN is
+     * configured, every state-changing action (and every diagnostic that
+     * can be spammed at the mesh) requires it, in the query or in an
+     * X-Mesh-Token header. Read-only status endpoints stay open. */
+    if (site_is_sensitive_action(action) &&
+        !site_request_carries_token(query))
+    {
+        printf("[HTTP] 403 /action/%s (no admin token)\n", action);
+        site_send_status(403, "This action requires the admin token.");
+        return;
+    }
 
     /* The POST body, if any, follows the blank line. */
     const char *separator = strstr(request_buffer, "\r\n\r\n");

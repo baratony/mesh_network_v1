@@ -1,2 +1,12 @@
 build
 !.vscode/*
+
+# --- local secrets: never commit these (Security_Audit findings 01/09/13) --
+Ethernet_FTP/ftp_credentials.h
+Website/site_secret.h
+
+# --- node-local ledgers that may hold real correspondence (finding 18) -----
+# (the asset generator no longer bakes these in, but they must not reach the
+#  repository either)
+Website/Discussion_Hall/current_discussion.txt
+Website/Post_Office/private_mesagges.txt

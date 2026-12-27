@@ -16,6 +16,7 @@ it however you like. Run it on any machine that can reach the node:
 Replace print_command() with whatever the real action should be.
 """
 
+import os
 import socket
 import sys
 
@@ -33,8 +34,18 @@ def print_command(command: str) -> None:
 def main() -> None:
     address = sys.argv[1] if len(sys.argv) > 1 else NODE_IP
 
+    # Security_Audit finding 13: if the node was built with a listener token
+    # (VP_PORT_TOKEN in Website/site_secret.h), it suppresses every command
+    # until the connected client proves who it is by sending that token as
+    # its first line. Set MESH_VP_TOKEN (or pass it as the second argument)
+    # to the same value the node uses.
+    token = sys.argv[2] if len(sys.argv) > 2 else os.environ.get("MESH_VP_TOKEN", "")
+
     connection = socket.create_connection((address, COMMAND_PORT))
     connection.settimeout(None)
+    if token:
+        connection.sendall((token + "\n").encode("utf-8"))
+        print(f"Sent the listener token; waiting for the node to accept...")
     print(f"Connected to {address}:{COMMAND_PORT}; waiting for commands...")
 
     buffer = b""

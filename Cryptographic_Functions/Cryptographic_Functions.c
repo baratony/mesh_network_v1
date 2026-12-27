@@ -9,6 +9,7 @@
 #include "hardware/regs/rosc.h"
 #include "hardware/clocks.h"
 #include "hardware/vreg.h"
+#include "pico/rand.h"
 #include "chacha20_drng.h"
 #include "mbedtls/sha256.h"
 #include "mbedtls/chachapoly.h"
@@ -47,51 +48,38 @@ void rosc_setup(void) {
 // Generate list of random numbers
 //
 // bit_length = how long you want your seed to be
+//
+// SECURITY (Security_Audit finding 05): every key this project generates -
+// RSA primes, Diffie-Hellman exponents and the DH modulus - is seeded from
+// here, so this function must deliver real entropy. The old implementation
+// read raw ROSC bits through a Von Neumann extractor and then folded them
+// into rand()/srand(); ROSC is an analog oscillator whose output can be
+// biased or even steered by an attacker with control of supply voltage or
+// RF emission, and rand() adds no entropy at all (it is a deterministic
+// PRNG and it discards the 32nd bit of every input word). The seed now comes
+// entirely from the RP2040's hardware true random number generator.
 // ======================================================
 
 void generate_random_seed(mpz_t result, int bit_length) {
 
+    int word_count = (bit_length + 63) / 64;
 
     mpz_set_ui(result, 0);
 
-    for (int i = 0; i < (bit_length/32); i++) {
+    for (int i = 0; i < word_count; i++) {
 
-        uint32_t random = 0;
+        uint64_t random = get_rand_64();
 
-        volatile uint32_t *rnd_reg =
-            (uint32_t *)(ROSC_BASE + ROSC_RANDOMBIT_OFFSET);
-
-        for (int k = 0; k < 32; k++) {
-
-            uint32_t bit1;
-            uint32_t bit2;
-
-            // Von Neumann extractor
-            while (1) {
-
-                bit1 = 0x1 & (*rnd_reg);
-
-                asm("nop");
-                asm("nop");
-                asm("nop");
-                asm("nop");
-
-                bit2 = 0x1 & (*rnd_reg);
-
-                // Only use bits if different
-                if (bit1 != bit2) {
-                    break;
-                }
-            }
-
-            random = (random << 1) | bit1;
-        }
-
-        srand(random);
+        /* Two 32-bit folds per 64-bit word: the SDK's add_ui takes a
+         * 32-bit unsigned long on this platform. */
+        uint32_t high = (uint32_t)(random >> 32);
+        uint32_t low = (uint32_t)random;
 
         mpz_mul_2exp(result, result, 32);
-        mpz_add_ui(result, result, rand());
+        mpz_add_ui(result, result, high);
 
+        mpz_mul_2exp(result, result, 32);
+        mpz_add_ui(result, result, low);
     }
 };
 
@@ -356,8 +344,11 @@ void DH_Generate_Private_Number(mpz_t Private_Number) {
     mpz_init(seed);
 
     printf("Generating Private Number of DHKE.\n");
-    generate_random_seed(seed, 128);
-    generate_random_number(seed, Private_Number, 256, 128);  // Default private number bit length is 256 bits created from a 128 bit seed.
+    /* SECURITY (Security_Audit finding 05): the exponent used to be drawn
+     * from only 128 bits of seed material. It now gets the full 256-bit
+     * range of the TRNG-seeded ChaCha20 stream. */
+    generate_random_seed(seed, 256);
+    generate_random_number(seed, Private_Number, 256, 256);
     printf("DH private number generated.\n");
 
     mpz_clear(seed);

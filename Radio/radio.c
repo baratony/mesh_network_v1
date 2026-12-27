@@ -182,6 +182,29 @@ _Static_assert(RADIO_PACKET_FIXED_HEADER_SIZE +
 #define RADIO_FRAGMENT_ACK_TURNAROUND_MS 150u
 #define RADIO_DH_MODULUS_BITS 1023u
 #define RADIO_DH_FIELD_SIZE ((RADIO_DH_MODULUS_BITS + 7u) / 8u)
+
+/* SECURITY (Security_Audit finding 04): the modulus of every Diffie-Hellman
+ * exchange this node starts is now FIXED. Previously the requester chose
+ * p itself and the responder only checked that it was an odd 1023-bit
+ * probable prime - an attacker could send a prime whose p-1 has small
+ * factors and force the shared secret into a tiny subgroup whose elements
+ * are all enumerable without knowing any private value. The constant below
+ * is a 1023-bit SAFE prime: p = 2q+1 with q prime and p == 3 (mod 4), so
+ * every element except 1 and p-1 generates a subgroup of order q or 2q,
+ * and g = 2 has been checked to have that large order for this p.
+ * Respond_To_DH_Exchange_Request additionally validates any parameters a
+ * peer sends, so even a node still running older firmware cannot trick
+ * this node into a weak exchange. */
+static const uint8_t radio_dh_safe_prime[RADIO_DH_FIELD_SIZE] = {
+    0x4b, 0xde, 0x37, 0x3a, 0x49, 0x67, 0x11, 0x60, 0x16, 0xdb, 0xdd, 0x03, 0xdf, 0xa7, 0x01, 0x7f,
+    0x54, 0xed, 0xa6, 0x80, 0x2f, 0x3c, 0x5d, 0x1f, 0x4d, 0x4f, 0xd3, 0x03, 0x50, 0x3a, 0x0a, 0x0b,
+    0x62, 0x5f, 0x41, 0xef, 0x0a, 0x60, 0x1c, 0x98, 0x5e, 0x30, 0xdf, 0x62, 0x16, 0xa5, 0xa4, 0x26,
+    0x3b, 0xa0, 0xa6, 0x2f, 0xec, 0x89, 0xb3, 0xef, 0xf7, 0x67, 0x13, 0x6b, 0xc3, 0xa5, 0xca, 0x8a,
+    0x62, 0x87, 0x70, 0xe3, 0x27, 0x6b, 0x85, 0x44, 0xd0, 0xb0, 0xbc, 0xbe, 0x59, 0x33, 0x32, 0xd4,
+    0xd7, 0x03, 0x22, 0xc0, 0x8d, 0x08, 0x83, 0xe1, 0x13, 0x42, 0xa2, 0x86, 0xff, 0x5a, 0x21, 0x65,
+    0xd8, 0x43, 0x29, 0x5b, 0xc4, 0x9d, 0xd7, 0x03, 0xed, 0x56, 0xe7, 0x34, 0xb8, 0xc1, 0x8d, 0x32,
+    0x0c, 0x1e, 0x91, 0x15, 0x07, 0x3f, 0x40, 0x64, 0x38, 0xb0, 0x0e, 0xeb, 0x97, 0xf3, 0x2d, 0x53
+};
 #define RADIO_DH_MESSAGE_SIZE (2u * RADIO_DH_FIELD_SIZE)
 #define RADIO_DH_HASH_SIZE 32u
 #define RADIO_DH_RESPONSE_MESSAGE_SIZE \
@@ -1135,6 +1158,276 @@ static bool radio_valid_rsa_public_modulus(const uint8_t *modulus)
     return modulus != NULL &&
            (modulus[0] & 0x80u) != 0 &&
            (modulus[RADIO_RSA_PUBLIC_MODULUS_SIZE - 1] & 1u) != 0;
+}
+
+/* One hex digit to its value, or -1. Used to decode the hashed passwords
+ * in trusted_nodes.txt and the pinned moduli in bootstrap_keys.txt. */
+static int radio_hex_digit_value(char character)
+{
+    if (character >= '0' && character <= '9')
+        return character - '0';
+    if (character >= 'a' && character <= 'f')
+        return character - 'a' + 10;
+    if (character >= 'A' && character <= 'F')
+        return character - 'A' + 10;
+    return -1;
+}
+
+/* --- bootstrap trust anchors (Security_Audit finding 03) -----------------
+ * global_rsa_key_list.txt is the root of trust for every signature in the
+ * mesh, yet the relay that fills it used to accept ANY modulus for ANY
+ * address from ANY radio peer: an attacker could pre-plant his own key
+ * pair under a victim's address (the first-writer-wins rule then made it
+ * permanent) or invent unlimited Sybil identities. The mitigation here is
+ * a trust anchor the operator provisions out of band: bootstrap_keys.txt,
+ * one row per trusted node,
+ *
+ *     GLOBALADDRESS,MODULUS_HEX
+ *
+ * (eight hex digits, a comma, then the 2048-bit modulus as 512 hex digits;
+ * '#' comments and blank lines are ignored).
+ *
+ * When the file exists, a key row is stored only when its address is
+ * pinned AND its modulus matches the pin byte for byte. When it does not
+ * exist, the mesh behaves exactly as before (permissive mode) and the
+ * console says so - provisioning the file is the documented way to turn
+ * pinning on. */
+#define RADIO_BOOTSTRAP_PIN_FILE "bootstrap_keys.txt"
+#define RADIO_BOOTSTRAP_PIN_MAX_ROWS 16u
+#define RADIO_BOOTSTRAP_PIN_ROW_SIZE \
+    (8u + 1u + 2u * RADIO_RSA_PUBLIC_MODULUS_SIZE + 2u)
+#define RADIO_BOOTSTRAP_PIN_FILE_MAX_SIZE \
+    (RADIO_BOOTSTRAP_PIN_MAX_ROWS * RADIO_BOOTSTRAP_PIN_ROW_SIZE)
+
+static uint8_t bootstrap_pin_file[RADIO_BOOTSTRAP_PIN_FILE_MAX_SIZE + 1];
+static size_t bootstrap_pin_file_length;
+static bool bootstrap_pin_file_overflow;
+
+static void bootstrap_pin_file_cb(uint8_t *data, uint16_t length)
+{
+    size_t available = sizeof(bootstrap_pin_file) - bootstrap_pin_file_length - 1;
+
+    if (length > available)
+    {
+        bootstrap_pin_file_overflow = true;
+        length = (uint16_t)available;
+    }
+
+    memcpy(&bootstrap_pin_file[bootstrap_pin_file_length], data, length);
+    bootstrap_pin_file_length += length;
+    bootstrap_pin_file[bootstrap_pin_file_length] = '\0';
+}
+
+/* Count the usable rows of the (already downloaded) pin file. A malformed
+ * row is counted too: a file the parser cannot fully read is a file the
+ * mesh must not trust in permissive mode. */
+static size_t radio_bootstrap_pin_rows(void)
+{
+    size_t rows = 0;
+    size_t line_start = 0;
+
+    while (line_start < bootstrap_pin_file_length)
+    {
+        size_t line_end = line_start;
+        while (line_end < bootstrap_pin_file_length &&
+               bootstrap_pin_file[line_end] != '\n')
+            ++line_end;
+
+        size_t row_end = line_end;
+        if (row_end > line_start &&
+            bootstrap_pin_file[row_end - 1u] == '\r')
+            --row_end;
+
+        if (row_end > line_start &&
+            bootstrap_pin_file[line_start] != '#')
+            ++rows;
+
+        line_start = line_end + 1u;
+    }
+
+    return rows;
+}
+
+/* Load the trust anchor. Returns:
+ *      1  the file exists and holds at least one row (enforce mode)
+ *      0  no file at all - permissive mode, store anything
+ *     -1  the file exists but is oversized/unreadable - refuse everything */
+static int radio_bootstrap_pins_prepare(ftp_client_t *ftp)
+{
+    bootstrap_pin_file_length = 0;
+    bootstrap_pin_file_overflow = false;
+    bootstrap_pin_file[0] = '\0';
+
+    if (ftp == NULL)
+        return -1;
+
+    bool downloaded =
+        ftp_download(ftp, RADIO_BOOTSTRAP_PIN_FILE, bootstrap_pin_file_cb);
+
+    if (bootstrap_pin_file_overflow)
+        return -1;
+
+    if (!downloaded)
+        return 0;
+
+    return radio_bootstrap_pin_rows() > 0 ? 1 : 0;
+}
+
+/* Look up one address in the prepared pin file. Returns:
+ *      1  pinned and the modulus matches
+ *      2  pinned but the modulus DIFFERS - a substitution attempt
+ *      0  not pinned at all */
+static int radio_bootstrap_pin_lookup(uint32_t address,
+                                      const uint8_t modulus[RADIO_RSA_PUBLIC_MODULUS_SIZE])
+{
+    size_t line_start = 0;
+
+    while (line_start < bootstrap_pin_file_length)
+    {
+        size_t line_end = line_start;
+        while (line_end < bootstrap_pin_file_length &&
+               bootstrap_pin_file[line_end] != '\n')
+            ++line_end;
+
+        size_t row_end = line_end;
+        if (row_end > line_start &&
+            bootstrap_pin_file[row_end - 1u] == '\r')
+            --row_end;
+
+        if (row_end > line_start && bootstrap_pin_file[line_start] != '#')
+        {
+            const uint8_t *comma = memchr(&bootstrap_pin_file[line_start],
+                                          ',',
+                                          row_end - line_start);
+
+            if (comma != NULL)
+            {
+                char address_text[16];
+                size_t address_length =
+                    (size_t)(comma - &bootstrap_pin_file[line_start]);
+
+                if (address_length > 0 && address_length < sizeof(address_text))
+                {
+                    memcpy(address_text,
+                           &bootstrap_pin_file[line_start],
+                           address_length);
+                    address_text[address_length] = '\0';
+
+                    char *end_of_number = NULL;
+                    unsigned long value =
+                        strtoul(address_text, &end_of_number, 16);
+
+                    if (end_of_number != NULL && *end_of_number == '\0' &&
+                        (uint32_t)value == address)
+                    {
+                        size_t hex_length = row_end -
+                            ((size_t)(comma - bootstrap_pin_file) + 1u);
+
+                        if (hex_length !=
+                            2u * RADIO_RSA_PUBLIC_MODULUS_SIZE)
+                            return 0; /* malformed pin row: treat as unpinned */
+
+                        uint8_t pinned[RADIO_RSA_PUBLIC_MODULUS_SIZE];
+                        bool well_formed = true;
+
+                        for (size_t i = 0; i < RADIO_RSA_PUBLIC_MODULUS_SIZE; ++i)
+                        {
+                            int high = radio_hex_digit_value(
+                                (char)bootstrap_pin_file[(size_t)(comma - bootstrap_pin_file) + 1u + 2u * i]);
+                            int low = radio_hex_digit_value(
+                                (char)bootstrap_pin_file[(size_t)(comma - bootstrap_pin_file) + 1u + 2u * i + 1u]);
+                            if (high < 0 || low < 0)
+                            {
+                                well_formed = false;
+                                break;
+                            }
+                            pinned[i] = (uint8_t)((high << 4) | low);
+                        }
+
+                        if (!well_formed)
+                            return 0;
+
+                        return memcmp(pinned, modulus,
+                                      sizeof(pinned)) == 0 ? 1 : 2;
+                    }
+                }
+            }
+        }
+
+        line_start = line_end + 1u;
+    }
+
+    return 0;
+}
+
+/* May this candidate ledger row be stored? Enforce mode requires a
+ * matching pin; permissive mode allows the row and warns once. */
+static bool radio_ledger_row_is_trustable(int pin_state,
+                                          uint32_t address,
+                                          const uint8_t modulus[RADIO_RSA_PUBLIC_MODULUS_SIZE])
+{
+    if (pin_state < 0)
+    {
+        printf("[LEDGER] %s is unreadable; refusing to store any key\n",
+               RADIO_BOOTSTRAP_PIN_FILE);
+        return false;
+    }
+
+    if (pin_state == 0)
+    {
+        static bool permissive_warned;
+        if (!permissive_warned)
+        {
+            permissive_warned = true;
+            printf("[LEDGER] WARNING: %s is absent, so key rows are stored "
+                   "without a trust anchor (Security_Audit finding 03). "
+                   "Provision the file to enforce pinning.\n",
+                   RADIO_BOOTSTRAP_PIN_FILE);
+        }
+        return true;
+    }
+
+    int match = radio_bootstrap_pin_lookup(address, modulus);
+
+    if (match == 1)
+        return true;
+
+    if (match == 2)
+        printf("[LEDGER] %08lX announced a modulus that differs from the "
+               "pin in %s - refusing (possible key substitution)\n",
+               (unsigned long)address,
+               RADIO_BOOTSTRAP_PIN_FILE);
+    else
+        printf("[LEDGER] %08lX is not pinned in %s - refusing\n",
+               (unsigned long)address,
+               RADIO_BOOTSTRAP_PIN_FILE);
+
+    return false;
+}
+
+/* Find the modulus the ledger currently holds for one address. Used to
+ * warn when a relay announces a DIFFERENT key for an address that is
+ * already in the ledger (Security_Audit finding 03). */
+static bool radio_ledger_row_modulus(uint32_t address,
+                                     uint8_t modulus[RADIO_RSA_PUBLIC_MODULUS_SIZE])
+{
+    if (global_rsa_keys_file_length % RADIO_RSA_KEY_ROW_SIZE != 0)
+        return false;
+
+    for (size_t offset = 0;
+         offset < global_rsa_keys_file_length;
+         offset += RADIO_RSA_KEY_ROW_SIZE)
+    {
+        if (radio_read_u32_be(&global_rsa_keys_file[offset]) == address)
+        {
+            memcpy(modulus,
+                   &global_rsa_keys_file[offset + sizeof(uint32_t)],
+                   RADIO_RSA_PUBLIC_MODULUS_SIZE);
+            return true;
+        }
+    }
+
+    return false;
 }
 
 
@@ -3463,6 +3756,35 @@ static bool radio_fetch_global_rsa_ledger_from_neighbor(
     if (!complete)
         return false;
 
+    /* SECURITY (Security_Audit finding 03): the CRC-32 above proves the
+     * transfer was not corrupted, not that the ledger is authentic. When
+     * bootstrap_keys.txt exists, every row of the downloaded ledger must
+     * match its pin before this node adopts the file. */
+    {
+        int pin_state = radio_bootstrap_pins_prepare(ftp);
+        bool pins_ok = true;
+
+        if (pin_state < 0 || pin_state == 1)
+        {
+            for (size_t row_offset = 0;
+                 row_offset < global_rsa_keys_file_length;
+                 row_offset += RADIO_RSA_KEY_ROW_SIZE)
+            {
+                if (!radio_ledger_row_is_trustable(
+                        pin_state,
+                        radio_read_u32_be(&global_rsa_keys_file[row_offset]),
+                        &global_rsa_keys_file[row_offset + sizeof(uint32_t)]))
+                {
+                    pins_ok = false;
+                    break;
+                }
+            }
+        }
+
+        if (!pins_ok)
+            return false;
+    }
+
     radio_packet_t acknowledgement;
     return radio_packet_create(&acknowledgement,
                                global_address,
@@ -4703,8 +5025,31 @@ bool Respond_To_RSA_Key_Relay(uint32_t global_address,
     return false;
     }
 
+    /* The address is already in the ledger: a DIFFERENT modulus for the
+     * same address is a key-substitution attempt and must be shouted
+     * about, not silently accepted (Security_Audit finding 03). */
     if (radio_rsa_key_address_saved(owner_address))
+    {
+        uint8_t stored[RADIO_RSA_PUBLIC_MODULUS_SIZE];
+        if (radio_ledger_row_modulus(owner_address, stored) &&
+            memcmp(stored, rsa_relay_reassembly,
+                   sizeof(stored)) != 0)
+        {
+            printf("[LEDGER] WARNING: %08lX announced a modulus that "
+                   "differs from the one already stored - ignoring the "
+                   "new announcement\n",
+                   (unsigned long)owner_address);
+        }
         return true;
+    }
+
+    /* SECURITY (Security_Audit finding 03): never store a key the trust
+     * anchor does not vouch for. */
+    int pin_state = radio_bootstrap_pins_prepare(ftp);
+    if (!radio_ledger_row_is_trustable(pin_state,
+                                       owner_address,
+                                       rsa_relay_reassembly))
+        return false;
 
     if (global_rsa_keys_file_length + RADIO_RSA_KEY_ROW_SIZE >
         sizeof(global_rsa_keys_file))
@@ -4774,6 +5119,60 @@ bool Respond_To_RSA_Key_Relay(uint32_t global_address,
     }
 
     return sent;
+}
+
+/* SECURITY (Security_Audit finding 04): validate the DH parameters a peer
+ * sends before computing anything with them. A modulus is only acceptable
+ * when it is an odd 1023-bit safe prime (p = 2q+1, q prime, p == 3 mod 4):
+ * with such a prime the only small-subgroup elements are 1 and p-1, and
+ * those are rejected explicitly. Anything else - a prime whose p-1 has
+ * small factors - lets an attacker force the shared secret into a set of
+ * values he can enumerate without knowing either private exponent. */
+static bool radio_dh_parameters_safe(const mpz_t modulus,
+                                     const mpz_t sender_number)
+{
+    mpz_t q;
+    mpz_t one_less;
+    mpz_t subgroup_check;
+    bool safe = false;
+
+    if (mpz_sizeinbase(modulus, 2) != RADIO_DH_MODULUS_BITS ||
+        mpz_even_p(modulus) ||
+        mpz_probab_prime_p(modulus, 10) == 0 ||
+        mpz_tdiv_ui(modulus, 4u) != 3u)
+        return false;
+
+    mpz_init(q);
+    mpz_init(one_less);
+    mpz_init(subgroup_check);
+
+    /* q = (p - 1) / 2 must itself be prime for p to be a safe prime. */
+    mpz_sub_ui(q, modulus, 1u);
+    mpz_tdiv_q_2exp(q, q, 1u);
+    if (mpz_probab_prime_p(q, 10) == 0)
+        goto done;
+
+    /* The public value must sit strictly inside [2, p-2]: 1 and p-1 are
+     * the only elements of order 1 and 2, i.e. the small subgroup. */
+    mpz_sub_ui(one_less, modulus, 1u);
+    if (mpz_cmp_ui(sender_number, 1u) <= 0 ||
+        mpz_cmp(sender_number, one_less) >= 0)
+        goto done;
+
+    /* Defence in depth: in a safe prime every element outside {1, p-1}
+     * has order q or 2q, so a value that reaches 1 after being raised to
+     * q belongs to the small subgroup anyway. */
+    mpz_powm(subgroup_check, sender_number, q, modulus);
+    if (mpz_cmp_ui(subgroup_check, 1u) == 0)
+        goto done;
+
+    safe = true;
+
+done:
+    mpz_clear(q);
+    mpz_clear(one_less);
+    mpz_clear(subgroup_check);
+    return safe;
 }
 
 /* ==========================================================================
@@ -4944,13 +5343,9 @@ bool Respond_To_DH_Exchange_Request(uint32_t global_address,
     radio_import_mpz_fixed(sender_dh_number,
                            &message[RADIO_DH_FIELD_SIZE],
                            RADIO_DH_FIELD_SIZE);
-    if (mpz_sizeinbase(dh_modulus, 2) != RADIO_DH_MODULUS_BITS ||
-        mpz_even_p(dh_modulus) ||
-        mpz_probab_prime_p(dh_modulus, 8) == 0 ||
-        mpz_cmp_ui(sender_dh_number, 1) <= 0 ||
-        mpz_cmp(sender_dh_number, dh_modulus) >= 0)
+    if (!radio_dh_parameters_safe(dh_modulus, sender_dh_number))
     {
-        printf("Encryption request contains invalid DH parameters\n");
+        printf("Encryption request contains unsafe DH parameters\n");
         goto cleanup_dh_request;
     }
 
@@ -6344,36 +6739,26 @@ bool Create_DH_Exchange_Packet(uint32_t target_global_address,
     mpz_t private_number;
     mpz_t sending_number;
     mpz_t modulus;
-    mpz_t random_number;
-    mpz_t seed;
     mpz_t generator;
 
     mpz_init(private_number);
     mpz_init(sending_number);
     mpz_init(modulus);
-    mpz_init(random_number);
-    mpz_init(seed);
     mpz_init(generator);
 
     bool success = false;
     uint8_t message[RADIO_DH_MESSAGE_SIZE];
     uint8_t signed_request[RADIO_DH_SIGNED_REQUEST_SIZE];
 
-    /* Build a safe 1023-bit prime p. Forcing the top and bottom bits keeps
-     * the candidate in the right range and odd, so generate_random_prime_number
-     * has less to search. The loop repeats until the result really is 1023
-     * bits, because rounding up can cross a bit boundary. */
-    do
-    {
-        generate_random_seed(seed, 256);
-        generate_random_number(seed,
-                              random_number,
-                              RADIO_DH_MODULUS_BITS,
-                              256);
-        mpz_setbit(random_number, RADIO_DH_MODULUS_BITS - 1u);
-        mpz_setbit(random_number, 0);
-        generate_random_prime_number(random_number, modulus);
-    } while (mpz_sizeinbase(modulus, 2) != RADIO_DH_MODULUS_BITS);
+    /* The parameters are FIXED (Security_Audit finding 04): the well-known
+     * safe prime above with g = 2. Generating a fresh prime per exchange was
+     * both slow and - because the responder trusted whatever modulus arrived
+     * - an invitation to small-subgroup attacks. */
+    radio_import_mpz_fixed(modulus,
+                           radio_dh_safe_prime,
+                           sizeof(radio_dh_safe_prime));
+    if (mpz_sizeinbase(modulus, 2) != RADIO_DH_MODULUS_BITS)
+        goto cleanup;
 
     mpz_set_ui(generator, 2);
     DH_Generate_Private_Number(private_number);
@@ -6440,8 +6825,6 @@ cleanup:
     mpz_clear(private_number);
     mpz_clear(sending_number);
     mpz_clear(modulus);
-    mpz_clear(random_number);
-    mpz_clear(seed);
     mpz_clear(generator);
     return success;
 }
@@ -7457,8 +7840,14 @@ bool Respond_To_Public_Message(uint32_t global_address,
  *       secret expires, a fresh exchange runs before the next command.
  *
  * The permission list is trusted_nodes.txt on the FTP server, one row per
- * line:  GLOBALADDRESS,access_password
- * A requester that is not on the list is rejected immediately. A listed
+ * line:  GLOBALADDRESS,sha256_of_access_password_hex
+ * SECURITY (Security_Audit finding 11): the file stores only the SHA-256
+ * hash of each password, never the password itself, and the sealed block a
+ * requester sends carries the same hash salted with 16 random bytes - so a
+ * passive listener on the mesh can no longer run an offline dictionary
+ * attack against the textbook-RSA seal, and a read of the FTP server does
+ * not disclose any usable password. A requester that is not on the list is
+ * rejected immediately. A listed
  * requester that fails the password three times is denied and locked out
  * for 20 minutes (RADIO_BEWITCH_LOCKOUT_MS); every later attempt while
  * locked is answered with DENIED_LOCKED and the seconds remaining.
@@ -7466,14 +7855,24 @@ bool Respond_To_Public_Message(uint32_t global_address,
 
 #define RADIO_TRUSTED_NODES_FILE "trusted_nodes.txt"
 #define RADIO_TRUSTED_NODES_FILE_MAX_SIZE 1024
-#define RADIO_TRUSTED_PASSWORD_MAX 64
+/* The stored value is now the 64-character hex SHA-256 of the password
+ * (Security_Audit finding 11), so the buffer holds 64 characters plus a
+ * NUL terminator. */
+#define RADIO_TRUSTED_PASSWORD_MAX 128
 
-/* The sealed inner plaintext: a fixed 36-byte block "BVP:" + the password.
- * Fixed size keeps the RSA block a single, unambiguous 256-byte number and
- * lets the target tell a real password from garbage it failed to open. */
+/* The sealed inner plaintext: a fixed block "BVP:" + SHA-256(password) +
+ * 16 random bytes (Security_Audit finding 11). The password itself never
+ * leaves the requester: the block carries its hash, and the random salt
+ * makes every sealed block unique so identical passwords cannot be spotted
+ * by comparing ciphertexts, nor dictionary-attacked offline against the
+ * target's public key. Fixed size keeps the RSA block a single, unambiguous
+ * 256-byte number and lets the target tell a real request from garbage. */
 #define RADIO_BEWITCH_ACCESS_MAGIC "BVP:"
+#define RADIO_BEWITCH_ACCESS_HASH_SIZE 32u
+#define RADIO_BEWITCH_ACCESS_SALT_SIZE 16u
 #define RADIO_BEWITCH_ACCESS_PLAIN_SIZE \
-    (sizeof(RADIO_BEWITCH_ACCESS_MAGIC) - 1u + RADIO_BEWITCH_PASSWORD_MAX)
+    (sizeof(RADIO_BEWITCH_ACCESS_MAGIC) - 1u + \
+     RADIO_BEWITCH_ACCESS_HASH_SIZE + RADIO_BEWITCH_ACCESS_SALT_SIZE)
 
 /* The sealed request on the wire: the 256-byte RSA block followed by the
  * 256-byte signature, laid end to end exactly like a signed DH message. */
@@ -7606,9 +8005,34 @@ static bool radio_trusted_nodes_download(ftp_client_t *ftp)
     return !trusted_nodes_file_overflow;
 }
 
+/* SECURITY (Security_Audit finding 11): compare the hash the sealed
+ * request carried against the hash trusted_nodes.txt stores for this
+ * requester. A row that still holds a plaintext password (the old format)
+ * fails here by construction - the file must be migrated to hashes. */
+static bool radio_sha256_hex_matches(const char *hex_text,
+                                     const uint8_t digest[RADIO_BEWITCH_ACCESS_HASH_SIZE])
+{
+    uint8_t decoded[RADIO_BEWITCH_ACCESS_HASH_SIZE];
+
+    if (hex_text == NULL ||
+        strlen(hex_text) != 2u * RADIO_BEWITCH_ACCESS_HASH_SIZE)
+        return false;
+
+    for (size_t i = 0; i < RADIO_BEWITCH_ACCESS_HASH_SIZE; ++i)
+    {
+        int high = radio_hex_digit_value(hex_text[2u * i]);
+        int low = radio_hex_digit_value(hex_text[2u * i + 1u]);
+        if (high < 0 || low < 0)
+            return false;
+        decoded[i] = (uint8_t)((high << 4) | low);
+    }
+
+    return memcmp(decoded, digest, sizeof(decoded)) == 0;
+}
+
 /* Find the password trusted_nodes.txt assigns to one address. The file is
- * line-based: GLOBALADDRESS,access_password, and the first row that names
- * the address wins. */
+ * line-based: GLOBALADDRESS,sha256_of_password_hex, and the first row that
+ * names the address wins. */
 static bool radio_trusted_password_for(ftp_client_t *ftp,
                                        uint32_t address,
                                        char *password,
@@ -7685,7 +8109,11 @@ static bool radio_trusted_password_for(ftp_client_t *ftp,
 /* --- the failure counter and the lockout ---------------------------------- */
 
 /* The tracker for one requester: found, or claimed in a free slot. A lock
- * whose time has run out is quietly reset, so the counter starts afresh. */
+ * whose time has run out is quietly reset, so the counter starts afresh.
+ * When every slot is busy this returns NULL and the caller must refuse the
+ * request: aliasing the new requester onto somebody else's tracker (the
+ * old behaviour) either skipped its lockout or locked out the wrong node
+ * (Security_Audit finding 12). */
 static radio_vp_auth_tracker_t *radio_vp_tracker_for(uint32_t address)
 {
     radio_vp_auth_tracker_t *empty = NULL;
@@ -7717,9 +8145,9 @@ static radio_vp_auth_tracker_t *radio_vp_tracker_for(uint32_t address)
         return empty;
     }
 
-    /* All slots busy: reuse the first one. The mesh is small enough that
-     * this is a corner that should never be hit. */
-    return &vp_auth_trackers[0];
+    /* All slots busy: refuse. Fail closed rather than corrupt another
+     * requester's lockout bookkeeping (Security_Audit finding 12). */
+    return NULL;
 }
 
 /* --- the grant bookkeeping ------------------------------------------------ */
@@ -7742,8 +8170,12 @@ static void radio_vp_grant_record(uint32_t peer)
         }
     }
 
-    vp_granted_peers[0] = peer;
-    vp_granted_valid[0] = true;
+    /* All grant slots busy: do NOT shadow somebody else's grant with this
+     * peer (Security_Audit finding 12). The new peer simply has no command
+     * access until a slot frees up - fail closed. */
+    printf("[BEWITCH] Grant table is full; access for %08lX was not "
+           "recorded\n",
+           (unsigned long)peer);
 }
 
 bool radio_bewitch_grant_is_active(uint32_t peer)
@@ -7911,13 +8343,35 @@ bool Send_Virtual_Port_Access_Request(uint32_t global_address,
         goto cleanup;
     }
 
+    /* SECURITY (Security_Audit finding 11): seal the password's SHA-256
+     * hash plus a random salt, never the password. The salt makes every
+     * sealed block unique (the old fixed block was deterministic, which is
+     * what enabled the offline dictionary attack), and the hash keeps the
+     * plaintext off the wire and out of trusted_nodes.txt. */
+    uint8_t password_hash[RADIO_BEWITCH_ACCESS_HASH_SIZE];
+    sha256_hash((const uint8_t *)password,
+                password_length,
+                password_hash);
+
     memset(plain_block, 0, sizeof(plain_block));
     memcpy(plain_block,
            RADIO_BEWITCH_ACCESS_MAGIC,
            sizeof(RADIO_BEWITCH_ACCESS_MAGIC) - 1u);
     memcpy(&plain_block[sizeof(RADIO_BEWITCH_ACCESS_MAGIC) - 1u],
-           password,
-           password_length);
+           password_hash,
+           sizeof(password_hash));
+
+    uint8_t *salt =
+        &plain_block[sizeof(RADIO_BEWITCH_ACCESS_MAGIC) - 1u +
+                     RADIO_BEWITCH_ACCESS_HASH_SIZE];
+    uint64_t salt_first = get_rand_64();
+    uint64_t salt_second = get_rand_64();
+    for (size_t i = 0; i < RADIO_BEWITCH_ACCESS_SALT_SIZE / 2u; ++i)
+    {
+        salt[i] = (uint8_t)(salt_first >> (56u - 8u * i));
+        salt[RADIO_BEWITCH_ACCESS_SALT_SIZE / 2u + i] =
+            (uint8_t)(salt_second >> (56u - 8u * i));
+    }
 
     radio_import_mpz_fixed(plain_value, plain_block, sizeof(plain_block));
     if (mpz_cmp(plain_value, target_modulus) >= 0)
@@ -8367,11 +8821,14 @@ static bool radio_vp_access_handle_incoming_request(
         goto cleanup;
     }
 
-    char password[RADIO_BEWITCH_PASSWORD_MAX + 1];
-    memcpy(password,
+    /* SECURITY (Security_Audit finding 11): the sealed block carries the
+     * SHA-256 of the requester's password, not the password; the trusted
+     * list stores the same hash. Neither side ever sees the plaintext on
+     * the mesh or in the permission file. */
+    uint8_t password_hash[RADIO_BEWITCH_ACCESS_HASH_SIZE];
+    memcpy(password_hash,
            &plain_block[sizeof(RADIO_BEWITCH_ACCESS_MAGIC) - 1u],
-           RADIO_BEWITCH_PASSWORD_MAX);
-    password[RADIO_BEWITCH_PASSWORD_MAX] = '\0';
+           sizeof(password_hash));
 
     /* 3. Judge it. Not on the list -> rejected immediately, nothing else
      *    is done for this requester. */
@@ -8409,6 +8866,14 @@ static bool radio_vp_access_handle_incoming_request(
      * 20 minutes have run. */
     radio_vp_auth_tracker_t *tracker = radio_vp_tracker_for(request->source);
 
+    if (tracker == NULL)
+    {
+        printf("[BEWITCH] No free lockout slot; the request from %08lX "
+               "was dropped\n",
+               (unsigned long)request->source);
+        goto cleanup;
+    }
+
     if (tracker->locked && !time_reached(tracker->locked_until))
     {
         uint16_t seconds_remaining =
@@ -8436,9 +8901,10 @@ static bool radio_vp_access_handle_incoming_request(
         goto cleanup;
     }
 
-    /* 4. The password itself. */
+    /* 4. The password itself: the sent hash must equal the hash stored
+     *    for this requester in trusted_nodes.txt. */
     bool password_matches =
-        strcmp(password, trusted_password) == 0;
+        radio_sha256_hex_matches(trusted_password, password_hash);
 
     if (!password_matches)
     {

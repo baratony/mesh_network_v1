@@ -106,7 +106,11 @@ if(NOT USING_FTP_SERVER)
     )
 endif()
 
-option(RADIO_DEBUG_RX_BYTES "Print received radio packet bytes" TRUE)
+# Per-packet hex dumps of every received radio frame are a DoS amplifier
+# (Security_Audit finding 15): the receive loop cannot keep up while it
+# prints. Keep them OFF for production builds; turn them on with
+# -DRADIO_DEBUG_RX_BYTES=TRUE when debugging the radio.
+option(RADIO_DEBUG_RX_BYTES "Print received radio packet bytes" FALSE)
 target_compile_definitions(mesh_network_v1 PRIVATE
     RADIO_DEBUG_RX_BYTES=$<BOOL:${RADIO_DEBUG_RX_BYTES}>
     USING_FTP_SERVER=$<BOOL:${USING_FTP_SERVER}>
@@ -133,7 +137,8 @@ target_link_libraries(mesh_network_v1
     pico_multicore
     pico_flash
     pico_mbedtls
-    pico_rand)
+    pico_rand
+    pico_unique_id)
 
 if(NOT USING_FTP_SERVER)
     target_link_libraries(mesh_network_v1 FatFs_SPI)
@@ -147,10 +152,14 @@ target_include_directories(mesh_network_v1 PRIVATE
         ${CMAKE_CURRENT_LIST_DIR}/Website
 )
 
-# Keep the final 4 KiB sector of the Pico's 2 MiB flash out of the firmware
-# image; radio.c uses it to persist this node's local radio address.
-set(MESH_LOCAL_ADDRESS_FLASH_SIZE 4096)
-math(EXPR MESH_FIRMWARE_FLASH_SIZE "(2 * 1024 * 1024) - ${MESH_LOCAL_ADDRESS_FLASH_SIZE}")
+# Keep the final 8 KiB (two sectors) of the Pico's 2 MiB flash out of the
+# firmware image:
+#   - the LAST sector persists this node's identity record (radio.c);
+#   - the sector below it persists this node's ENCRYPTED RSA key pair
+#     (mesh_network_v1.c; Security_Audit finding 02 - the private exponent
+#     must never live on the FTP server).
+set(MESH_RESERVED_FLASH_SIZE 8192)
+math(EXPR MESH_FIRMWARE_FLASH_SIZE "(2 * 1024 * 1024) - ${MESH_RESERVED_FLASH_SIZE}")
 set(MESH_FLASH_REGION_DIR "${CMAKE_CURRENT_BINARY_DIR}/mesh_flash_region")
 file(MAKE_DIRECTORY "${MESH_FLASH_REGION_DIR}")
 set(PICO_FLASH_SIZE_BYTES_STRING "${MESH_FIRMWARE_FLASH_SIZE}")

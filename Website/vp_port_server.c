@@ -22,6 +22,17 @@
 
 #include "pico/stdlib.h"
 
+/* SECURITY (Security_Audit finding 13): the command port used to deliver
+ * every decrypted mesh command to the FIRST program that connected - no
+ * authentication at all, so any LAN host could steal the commands and
+ * block the real listener. When Website/site_secret.h (git-ignored) defines
+ * VP_PORT_TOKEN, a freshly connected client must first send that token as
+ * its first line before the node hands it anything; until then every
+ * command is dropped. Without the file the behaviour is unchanged. */
+#if __has_include("site_secret.h")
+#include "site_secret.h"
+#endif
+
 /* Sockets 0 and 1 are the FTP client's, socket 2 is the site server's.
  * This is the next free one, and it stays free: nothing else opens it. */
 #define VP_PORT_SOCKET      3
@@ -34,6 +45,9 @@
 
 static volatile bool vp_client_connected;
 static bool vp_disconnect_started;
+static bool vp_client_authenticated;
+static char vp_pending_token_line[128];
+static size_t vp_pending_token_length;
 static absolute_time_t vp_idle_deadline;
 
 /* How long an idle listener is allowed to sit connected before this node
@@ -126,6 +140,14 @@ void vp_port_server_poll(void)
                 printf("[VP PORT] command listener connected\n");
                 vp_client_connected = true;
                 vp_disconnect_started = false;
+                vp_client_authenticated = false;
+                vp_pending_token_length = 0;
+                vp_pending_token_line[0] = '\0';
+#ifdef VP_PORT_TOKEN
+                printf("[VP PORT] waiting for the listener's %u-byte token "
+                       "line before any command is delivered\n",
+                       (unsigned)(sizeof(VP_PORT_TOKEN) - 1u));
+#endif
                 vp_idle_deadline =
                     make_timeout_time_ms(VP_KEEP_ALIVE_TIMEOUT_MS);
             }
@@ -134,7 +156,10 @@ void vp_port_server_poll(void)
                 break;
 
             /* The listener program only reads; anything it sends back is
-             * drained so the socket never fills. */
+             * drained so the socket never fills. When a token is
+             * configured, the FIRST line a client sends must be that
+             * token (Security_Audit finding 13); after authentication the
+             * bytes are drained as before. */
             uint16_t available = getSn_RX_RSR(VP_PORT_SOCKET);
             if (available > 0)
             {
@@ -142,8 +167,46 @@ void vp_port_server_poll(void)
                 int32_t received = recv(VP_PORT_SOCKET, drain,
                                         sizeof(drain));
                 if (received > 0)
+                {
                     vp_idle_deadline =
                         make_timeout_time_ms(VP_KEEP_ALIVE_TIMEOUT_MS);
+
+#ifdef VP_PORT_TOKEN
+                    if (!vp_client_authenticated)
+                    {
+                        for (int32_t i = 0; i < received; ++i)
+                        {
+                            if (drain[i] == '\n' || drain[i] == '\r')
+                            {
+                                vp_pending_token_line[
+                                    vp_pending_token_length] = '\0';
+                                if (strcmp(vp_pending_token_line,
+                                           VP_PORT_TOKEN) == 0)
+                                {
+                                    vp_client_authenticated = true;
+                                    printf("[VP PORT] listener token "
+                                           "accepted; commands may now be "
+                                           "delivered\n");
+                                }
+                                else
+                                {
+                                    printf("[VP PORT] wrong token from the "
+                                           "connected client; commands stay "
+                                           "suppressed\n");
+                                }
+                                vp_pending_token_length = 0;
+                                continue;
+                            }
+
+                            if (vp_pending_token_length + 1u <
+                                sizeof(vp_pending_token_line))
+                                vp_pending_token_line[
+                                    vp_pending_token_length++] =
+                                    (char)drain[i];
+                        }
+                    }
+#endif
+                }
             }
 
             if (time_reached(vp_idle_deadline))
@@ -215,6 +278,17 @@ bool vp_port_server_send_command(const char *command,
         printf("[VP PORT] command dropped: no listener is connected\n");
         return false;
     }
+
+#ifdef VP_PORT_TOKEN
+    if (!vp_client_authenticated)
+    {
+        /* Somebody connected but never proved who they are (Security_Audit
+         * finding 13): the decrypted command must not reach them. */
+        printf("[VP PORT] command dropped: the connected client has not "
+               "sent the listener token\n");
+        return false;
+    }
+#endif
 
     /* The line terminator is part of what the listener program reads: one
      * command, one line. */

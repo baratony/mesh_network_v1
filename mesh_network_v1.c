@@ -10,11 +10,16 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 
 #include "pico/stdlib.h"
 #include "pico/flash.h"
+#include "hardware/flash.h"
+#include "hardware/regs/addressmap.h"
 #include "pico/multicore.h"
 #include "pico/mutex.h"
+#include "pico/unique_id.h"
+#include "pico/rand.h"
 #include "hardware/rtc.h"
 #include "hardware/uart.h"
 
@@ -54,9 +59,17 @@
 #define NODE_CREATION_MONTH 9
 #define NODE_CREATION_DAY   6
 
-/* File that keeps this node's own RSA key pair. */
+/* Legacy name of the file that used to keep this node's own RSA key pair on
+ * the FTP server. Security_Audit finding 02: the private exponent now lives
+ * in the node's own reserved flash sector and is NEVER uploaded; the name is
+ * kept only so that older firmware's key files can be migrated in once. */
 #define NODE_KEY_FILE       "node_rsa_key.txt"
 #define NODE_KEY_FILE_MAX   1400
+
+/* The reserved flash sector pair this node owns (see CMakeLists.txt):
+ *   - the LAST sector holds the node identity record (radio.c);
+ *   - the sector BELOW it holds this node's encrypted RSA key pair. */
+#define MESH_NODE_KEY_FLASH_OFFSET (PICO_FLASH_SIZE_BYTES - 2 * FLASH_SECTOR_SIZE)
 
 /* How many times the whole join sequence is tried when the radio hears
  * nobody. A node with no neighbours in range has not joined the mesh, and
@@ -97,12 +110,27 @@
  * 2. Shared node state
  * --------------------------------------------------------------------------- */
 
-/* Replace these placeholders with the FTP server's connection details. */
+/* SECURITY (Security_Audit finding 01): the FTP server's connection details
+ * no longer live in this file. Copy Ethernet_FTP/ftp_credentials.h.example
+ * to Ethernet_FTP/ftp_credentials.h (which is git-ignored) and fill in the
+ * real values there. Without that file the node boots on the built-in
+ * placeholder and says so loudly, so a deployment can never silently ship
+ * real credentials through the repository again. */
+#if __has_include("ftp_credentials.h")
+#include "ftp_credentials.h"
+#else
+#define MESH_FTP_SERVER_IP   "192.168.12.109"
+#define MESH_FTP_PORT        21
+#define MESH_FTP_USERNAME    "mesh-node"
+#define MESH_FTP_PASSWORD    "change-me"
+#define MESH_FTP_USING_DEFAULT_CREDENTIALS 1
+#endif
+
 static ftp_client_t node_ftp = {
-    .server_ip = "192.168.12.109",
-    .port = 21,
-    .username = "x",
-    .password = "x",
+    .server_ip = MESH_FTP_SERVER_IP,
+    .port = MESH_FTP_PORT,
+    .username = MESH_FTP_USERNAME,
+    .password = MESH_FTP_PASSWORD,
     .debug = 1,
 };
 
@@ -321,7 +349,12 @@ static bool send_reply(const radio_packet_t *request,
  *   - have we already handled it (duplicate / retransmission)?
  * --------------------------------------------------------------------------- */
 
-#define RECENT_PACKETS 16
+/* SECURITY (Security_Audit finding 14): the duplicate cache used to be 16
+ * entries keyed by source ^ sequence ^ (command << 12) - a lossy XOR that
+ * an attacker can collide on purpose to make legitimate packets be dropped
+ * as "already seen". The key is now a proper 32-bit mix of all the fields
+ * that identify a transmission, and the window is four times wider. */
+#define RECENT_PACKETS 64
 
 static uint32_t recent_packets[RECENT_PACKETS];
 static uint8_t recent_count;
@@ -410,9 +443,15 @@ static bool packet_already_seen(const radio_packet_t *packet)
         packet->path_length > 1u)
         return false;
 
-    uint32_t key = packet->source ^
-                   (uint32_t)packet->sequence ^
-                   ((uint32_t)packet->command << 12);
+    uint32_t key = 2166136261u;
+    key = (key ^ packet->source) * 16777619u;
+    key = (key ^ (uint32_t)packet->sequence) * 16777619u;
+    key = (key ^ (uint32_t)packet->command) * 16777619u;
+    key = (key ^ ((uint32_t)packet->flags << 8)) * 16777619u;
+    key = (key ^ (uint32_t)packet->length) * 16777619u;
+    key ^= key >> 15;
+    key *= 2246822507u;
+    key ^= key >> 13;
 
     for (uint8_t i = 0; i < recent_count; ++i)
     {
@@ -429,6 +468,8 @@ static bool packet_already_seen(const radio_packet_t *packet)
 /* ---------------------------------------------------------------------------
  * 5. Command handlers that do not exist in radio.c
  * --------------------------------------------------------------------------- */
+
+static void mesh_console_print_payload(const uint8_t *data, size_t length);
 
 static void handle_pong(const radio_packet_t *packet)
 {
@@ -499,25 +540,73 @@ static void handle_data_packet(const radio_packet_t *packet)
             return;
         }
 
-        printf("[RADIO] Data from %08lX: %.*s\n",
-               (unsigned long)packet->source,
-               (int)ciphertext_length,
-               (char *)plaintext);
+        /* SECURITY (Security_Audit finding 16): print exactly what was
+         * decrypted (the tag was already consumed, so it is
+         * ciphertext_length - 16, not ciphertext_length), and pass every
+         * byte through a printable filter so a remote peer cannot smuggle
+         * terminal control characters into this node's console. */
+        printf("[RADIO] Data from %08lX: ", (unsigned long)packet->source);
+        mesh_console_print_payload(plaintext,
+                                   ciphertext_length - 16u);
+        printf("\n");
 
         return;
     }
 
-    printf("[RADIO] Data from %08lX: %.*s\n",
-           (unsigned long)packet->source,
-           (int)packet->length,
-           (char *)packet->data);
+    printf("[RADIO] Data from %08lX: ", (unsigned long)packet->source);
+    mesh_console_print_payload(packet->data, packet->length);
+    printf("\n");
 }
 
+/* Print attacker-controlled payload bytes without letting them rewrite the
+ * console: anything outside printable ASCII becomes a dot. (Security_Audit
+ * finding 16.) */
+static void mesh_console_print_payload(const uint8_t *data, size_t length)
+{
+    for (size_t i = 0; i < length; ++i)
+    {
+        char character = (char)data[i];
+        if (character >= 0x20 && character <= 0x7E)
+            putchar(character);
+        else
+            putchar('.');
+    }
+}
+
+/* SECURITY (Security_Audit finding 08): SET_OUTPUT has no cryptographic
+ * authentication - the mesh's control channel predates any signing of it.
+ * At minimum it must come from a node this node actually neighbours, so a
+ * stranger shouting on the frequency cannot toggle the outputs. (The full
+ * fix - a control key signed by the operator - is described in the audit.) */
 static void handle_set_output(const radio_packet_t *packet)
 {
     if (packet->length < 2)
     {
         printf("[RADIO] SET_OUTPUT payload is too short\n");
+        return;
+    }
+
+    radio_neighbor_t neighbors[RADIO_NEIGHBOR_COUNT_MAX];
+    uint8_t neighbor_count = 0;
+    bool known_neighbor = false;
+
+    if (radio_download_neighbor_file(&node_ftp) &&
+        radio_parse_neighbor_file(neighbors, &neighbor_count))
+    {
+        for (uint8_t i = 0; i < neighbor_count; ++i)
+        {
+            if (neighbors[i].global_address == packet->source)
+            {
+                known_neighbor = true;
+                break;
+            }
+        }
+    }
+
+    if (!known_neighbor)
+    {
+        printf("[RADIO] SET_OUTPUT from non-neighbour %08lX refused\n",
+               (unsigned long)packet->source);
         return;
     }
 
@@ -547,12 +636,32 @@ static void handle_get_status(const radio_packet_t *packet)
     status[4] = (uint8_t)(node_local_address >> 8);
     status[5] = (uint8_t)(node_local_address);
 
+    radio_neighbor_t neighbors[RADIO_NEIGHBOR_COUNT_MAX];
     uint8_t neighbor_count = 0;
+    bool known_neighbor = false;
 
-    if (radio_download_neighbor_file(&node_ftp))
+    if (radio_download_neighbor_file(&node_ftp) &&
+        radio_parse_neighbor_file(neighbors, &neighbor_count))
     {
-        radio_neighbor_t neighbors[RADIO_NEIGHBOR_COUNT_MAX];
-        radio_parse_neighbor_file(neighbors, &neighbor_count);
+        for (uint8_t i = 0; i < neighbor_count; ++i)
+        {
+            if (neighbors[i].global_address == packet->source)
+            {
+                known_neighbor = true;
+                break;
+            }
+        }
+    }
+
+    /* SECURITY (Security_Audit finding 08): status used to be answered -
+     * by BROADCAST - to anyone who asked, which is a free reconnaissance
+     * tool for an attacker on the frequency. Only a known neighbour gets
+     * an answer now. */
+    if (!known_neighbor)
+    {
+        printf("[RADIO] GET_STATUS from non-neighbour %08lX refused\n",
+               (unsigned long)packet->source);
+        return;
     }
 
     status[6] = neighbor_count;
@@ -986,10 +1095,154 @@ static void dispatch_packet(const radio_packet_t *packet)
 
 /* ---------------------------------------------------------------------------
  * 7. RSA key pair
+ *
+ * SECURITY (Security_Audit finding 02): the private exponent never leaves
+ * this device. It is stored, encrypted, in the node's own reserved flash
+ * sector (the one below the identity record - see CMakeLists.txt), under a
+ * key derived from the chip's unique ID with ChaCha20-Poly1305, the same
+ * AEAD the mesh already uses. Nobody with FTP access - and nobody at all
+ * without physically opening the node - can read it.
  * --------------------------------------------------------------------------- */
 
 static char key_file_text[NODE_KEY_FILE_MAX];
 static size_t key_file_length;
+
+#define MESH_NODE_KEY_BLOB_MAGIC "MRK1"
+#define MESH_NODE_KEY_BLOB_HEADER_SIZE (4u + 2u + 12u + 16u) /* magic, len, nonce, tag */
+
+/* The encryption key for the stored blob: SHA-256 of a fixed label and the
+ * 16 bytes of silicon uniqueness every RP2040 carries. Two nodes of the
+ * same build therefore never share a storage key. */
+static void mesh_node_key_storage_key(uint8_t key[32])
+{
+    pico_unique_board_id_t board_id;
+    uint8_t seed_material[PICO_UNIQUE_BOARD_ID_SIZE_BYTES +
+                          sizeof("mesh node rsa key v1") - 1u + 1u];
+
+    pico_get_unique_board_id(&board_id);
+
+    memcpy(seed_material, board_id.id, PICO_UNIQUE_BOARD_ID_SIZE_BYTES);
+    memcpy(&seed_material[PICO_UNIQUE_BOARD_ID_SIZE_BYTES],
+           "mesh node rsa key v1",
+           sizeof("mesh node rsa key v1") - 1u);
+    seed_material[sizeof(seed_material) - 1u] = '\0';
+
+    sha256_hash(seed_material, sizeof(seed_material), key);
+}
+
+typedef struct
+{
+    const uint8_t *blob;
+    uint32_t blob_length;
+} mesh_node_key_write_context_t;
+
+static void mesh_node_key_write_execute(void *context)
+{
+    mesh_node_key_write_context_t *ctx = context;
+
+    flash_range_erase(MESH_NODE_KEY_FLASH_OFFSET, FLASH_SECTOR_SIZE);
+    flash_range_program(MESH_NODE_KEY_FLASH_OFFSET,
+                        ctx->blob,
+                        ctx->blob_length);
+}
+
+static bool node_key_flash_store(const char *text, size_t length)
+{
+    if (text == NULL || length == 0 || length >= NODE_KEY_FILE_MAX)
+        return false;
+
+    /* Static, not stack: Core 1 runs on a small stack and the blob is as
+     * large as the whole key file. */
+    static uint8_t blob[MESH_NODE_KEY_BLOB_HEADER_SIZE + NODE_KEY_FILE_MAX];
+
+    uint8_t key[32];
+    uint8_t nonce[12];
+    uint8_t tag[16];
+
+    mesh_node_key_storage_key(key);
+
+    /* A fresh random nonce per write: the same storage key is reused, so
+     * nonce reuse across writes must never happen. */
+    uint64_t nonce_first = get_rand_64();
+    uint64_t nonce_second = get_rand_64();
+    for (size_t i = 0; i < 6u; ++i)
+        nonce[i] = (uint8_t)(nonce_first >> (8u * i));
+    for (size_t i = 0; i < 6u; ++i)
+        nonce[6u + i] = (uint8_t)(nonce_second >> (8u * i));
+
+    memcpy(blob, MESH_NODE_KEY_BLOB_MAGIC, 4u);
+    blob[4] = (uint8_t)(length >> 8);
+    blob[5] = (uint8_t)length;
+    memcpy(&blob[6], nonce, sizeof(nonce));
+
+    if (chacha20poly1305_encrypt(key,
+                                 nonce,
+                                 (const uint8_t *)text,
+                                 length,
+                                 &blob[MESH_NODE_KEY_BLOB_HEADER_SIZE],
+                                 tag) != 0)
+    {
+        printf("[NODE] Could not encrypt the key pair for flash storage\n");
+        return false;
+    }
+
+    memcpy(&blob[6u + sizeof(nonce)], tag, sizeof(tag));
+
+    mesh_node_key_write_context_t context = {
+        .blob = blob,
+        .blob_length = (uint32_t)(MESH_NODE_KEY_BLOB_HEADER_SIZE + length),
+    };
+
+    int result = flash_safe_execute(mesh_node_key_write_execute,
+                                    &context,
+                                    3000u);
+
+    if (result != PICO_OK)
+    {
+        printf("[NODE] Could not write the key pair to flash (error %d)\n",
+               result);
+        return false;
+    }
+
+    return true;
+}
+
+static bool node_key_flash_load(char *out, size_t out_size)
+{
+    if (out == NULL || out_size < 2u)
+        return false;
+
+    /* The reserved sector is memory-mapped exactly like the identity record
+     * radio.c reads: no copy needed, just validate and decrypt in place. */
+    const uint8_t *blob =
+        (const uint8_t *)(uintptr_t)(XIP_BASE + MESH_NODE_KEY_FLASH_OFFSET);
+
+    if (memcmp(blob, MESH_NODE_KEY_BLOB_MAGIC, 4u) != 0)
+        return false;
+
+    size_t length = ((size_t)blob[4] << 8) | blob[5];
+    if (length == 0 || length >= NODE_KEY_FILE_MAX ||
+        out_size < length + 1u)
+        return false;
+
+    uint8_t key[32];
+    mesh_node_key_storage_key(key);
+
+    if (chacha20poly1305_decrypt(key,
+                                 &blob[6],
+                                 &blob[MESH_NODE_KEY_BLOB_HEADER_SIZE],
+                                 length,
+                                 &blob[6u + 12u],
+                                 (uint8_t *)out) != 0)
+    {
+        /* Wrong key, corrupted sector, or a blob from another build:
+         * simply report "nothing stored". */
+        return false;
+    }
+
+    out[length] = '\0';
+    return true;
+}
 
 static void key_file_cb(uint8_t *data, uint16_t length)
 {
@@ -1015,6 +1268,21 @@ static bool node_load_or_generate_rsa_keypair(void)
     key_file_length = 0;
     key_file_text[0] = '\0';
 
+    /* First, the node's own encrypted flash copy (Security_Audit finding
+     * 02): the private exponent stays on the device. */
+    if (node_key_flash_load(key_file_text, sizeof(key_file_text)) &&
+        sscanf(key_file_text, "%699s %699s", modulus_text, exponent_text) == 2 &&
+        mpz_set_str(rsa_public_modulus, modulus_text, 10) == 0 &&
+        mpz_set_str(rsa_private_exponent, exponent_text, 10) == 0)
+    {
+        printf("[NODE] RSA key pair loaded from the node's flash sector\n");
+        return true;
+    }
+
+    /* Migration path, for firmware from before the audit: the old build
+     * stored the key pair in the clear on the FTP server. Load it once,
+     * move it into flash, and tell the operator to delete the server-side
+     * copy immediately. */
     network_lock_enter();
     bool downloaded = ftp_download(&node_ftp, NODE_KEY_FILE, key_file_cb);
     network_lock_exit();
@@ -1024,7 +1292,16 @@ static bool node_load_or_generate_rsa_keypair(void)
         mpz_set_str(rsa_public_modulus, modulus_text, 10) == 0 &&
         mpz_set_str(rsa_private_exponent, exponent_text, 10) == 0)
     {
-        printf("[NODE] RSA key pair loaded from %s\n", NODE_KEY_FILE);
+        bool stored = node_key_flash_store(key_file_text,
+                                           strlen(key_file_text));
+        printf("[NODE] Key pair migrated from %s into the node's flash. "
+               "DELETE that file from the FTP server NOW - it contains "
+               "this node's private key in the clear.\n",
+               NODE_KEY_FILE);
+        if (!stored)
+            printf("[NODE] WARNING: the flash copy failed; this boot runs "
+                   "on the migrated key but the next boot will generate a "
+                   "new identity unless the file is still there.\n");
         return true;
     }
 
@@ -1032,7 +1309,8 @@ static bool node_load_or_generate_rsa_keypair(void)
 }
 
 /* Build a fresh RSA key pair without blocking HTTP during the CPU-intensive
- * work, then acquire the network lock only for the FTP upload. */
+ * work, then write it to the node's own flash sector. The private exponent
+ * is never sent anywhere (Security_Audit finding 02). */
 static bool node_generate_rsa_keypair(void)
 {
     enum
@@ -1110,24 +1388,21 @@ static bool node_generate_rsa_keypair(void)
         return false;
     }
 
-    network_lock_enter();
-    bool uploaded = ftp_upload(&node_ftp,
-                               NODE_KEY_FILE,
-                               (uint8_t *)file,
-                               (uint32_t)length);
-    network_lock_exit();
-
-    if (!uploaded)
+    /* SECURITY (Security_Audit finding 02): the key pair is written to the
+     * node's own encrypted flash sector - never uploaded to the FTP server,
+     * where anyone with the (previously public) credentials could read the
+     * private exponent and impersonate this node forever. */
+    if (!node_key_flash_store(file, (size_t)length))
     {
-        printf("[NODE] Could not save %s to the FTP server; check the FTP user's write permission and directory\n",
-               NODE_KEY_FILE);
+        printf("[NODE] Could not save the new key pair to the node's flash sector\n");
         return false;
     }
 
     /* Our own modulus is not written into the ledger here: it is published
      * with Relay_RSA_Public_Key, which every neighbour's
      * Respond_To_RSA_Key_Relay stores and forwards. Both callers do that. */
-    printf("[NODE] New RSA key pair generated and stored as %s\n", NODE_KEY_FILE);
+    printf("[NODE] New RSA key pair generated and stored in the node's "
+           "encrypted flash sector\n");
 
     return true;
 }
@@ -1290,16 +1565,22 @@ enum
 static volatile bool pending_snapshot_refresh;
 static volatile uint8_t site_snapshot_status;
 
+/* SECURITY (Security_Audit finding 20b): the handoff flags below are written
+ * by Core 0 (the web actions) and consumed by Core 1 (the radio loop). They
+ * are now proper atomics with release/acquire ordering, so the buffers that
+ * precede them can never be observed half-written by the other core. */
 static char pending_public_text[SITE_ACTION_TEXT_MAX];
-static volatile bool pending_public_active;
+static atomic_bool pending_public_active;
 
 static char pending_private_text[SITE_ACTION_TEXT_MAX];
 static char pending_private_recipient[SITE_ACTION_NAME_MAX];
-static volatile bool pending_private_active;
+static atomic_bool pending_private_active;
 
-static volatile bool pending_reset_active;
-static volatile bool pending_keys_active;
-static volatile bool pending_node_test_active;
+static atomic_bool pending_reset_active;
+static atomic_bool pending_keys_active;
+static atomic_bool pending_node_test_active;
+/* Written before pending_node_test_active is set, read after it is seen:
+ * an aligned 32-bit word cannot tear on this core pair. */
 static volatile uint32_t pending_node_test_target;
 static volatile bool core1_startup_failed;
 
@@ -1323,7 +1604,7 @@ bool site_action_discussion_send(const char *message)
 
     /* One post at a time: a second click before the first was carried out is
      * dropped rather than overwriting it. */
-    if (pending_public_active)
+    if (atomic_load(&pending_public_active))
         return false;
 
     size_t length = strlen(message);
@@ -1332,7 +1613,7 @@ bool site_action_discussion_send(const char *message)
 
     memcpy(pending_public_text, message, length);
     pending_public_text[length] = '\0';
-    pending_public_active = true;
+    atomic_store(&pending_public_active, true);
     return true;
 }
 
@@ -1346,7 +1627,7 @@ bool site_action_post_send(const char *recipient, const char *message)
         return false;
     }
 
-    if (pending_private_active)
+    if (atomic_load(&pending_private_active))
     {
         printf("[SITE] Private letter rejected: another letter is still pending\n");
         return false;
@@ -1365,7 +1646,7 @@ bool site_action_post_send(const char *recipient, const char *message)
 
     memcpy(pending_private_recipient, recipient, length);
     pending_private_recipient[length] = '\0';
-    pending_private_active = true;
+    atomic_store(&pending_private_active, true);
     printf("[SITE] Private letter queued for %s (%u characters)\n",
            pending_private_recipient,
            (unsigned)strlen(pending_private_text));
@@ -1401,18 +1682,18 @@ const char *site_action_snapshot_status(void)
 /* Curia Regis: "Reset Node". */
 bool site_action_node_reset(void)
 {
-    if (pending_reset_active)
+    if (atomic_load(&pending_reset_active))
         return false;
-    pending_reset_active = true;
+    atomic_store(&pending_reset_active, true);
     return true;
 }
 
 /* Curia Regis: "Regenerate Keys". */
 bool site_action_keys_regenerate(void)
 {
-    if (pending_keys_active)
+    if (atomic_load(&pending_keys_active))
         return false;
-    pending_keys_active = true;
+    atomic_store(&pending_keys_active, true);
     return true;
 }
 
@@ -1469,11 +1750,11 @@ static bool parse_global_address(const char *text, uint32_t *address)
 
 static char pending_bewitch_target[SITE_ACTION_NAME_MAX];
 static char pending_bewitch_password[RADIO_BEWITCH_PASSWORD_MAX + 1u];
-static volatile bool pending_bewitch_request_active;
+static atomic_bool pending_bewitch_request_active;
 
 static char pending_bewitch_command_target[SITE_ACTION_NAME_MAX];
 static char pending_bewitch_command_text[SITE_ACTION_TEXT_MAX];
-static volatile bool pending_bewitch_command_active;
+static atomic_bool pending_bewitch_command_active;
 
 /* The peers this node has been granted access TO: eight hex digits each,
  * comma separated in the string the page shows. */
@@ -1537,7 +1818,7 @@ bool site_action_bewitch_request(const char *target, const char *password)
         return false;
     }
 
-    if (pending_bewitch_request_active)
+    if (atomic_load(&pending_bewitch_request_active))
     {
         printf("[SITE] Bewitch request rejected: another one is pending\n");
         return false;
@@ -1553,7 +1834,7 @@ bool site_action_bewitch_request(const char *target, const char *password)
     memcpy(pending_bewitch_password, password, length);
     pending_bewitch_password[length] = '\0';
 
-    pending_bewitch_request_active = true;
+    atomic_store(&pending_bewitch_request_active, true);
     return true;
 }
 
@@ -1573,7 +1854,7 @@ bool site_action_bewitch_command(const char *target, const char *command)
         return false;
     }
 
-    if (pending_bewitch_command_active)
+    if (atomic_load(&pending_bewitch_command_active))
     {
         printf("[SITE] Bewitch command rejected: another one is pending\n");
         return false;
@@ -1591,7 +1872,7 @@ bool site_action_bewitch_command(const char *target, const char *command)
     memcpy(pending_bewitch_command_text, command, length);
     pending_bewitch_command_text[length] = '\0';
 
-    pending_bewitch_command_active = true;
+    atomic_store(&pending_bewitch_command_active, true);
     return true;
 }
 
@@ -1627,7 +1908,7 @@ bool site_action_node_test(const char *target_text)
     uint32_t target;
     if (core1_startup_failed ||
         !parse_global_address(target_text, &target) ||
-        pending_node_test_active ||
+        atomic_load(&pending_node_test_active) ||
         node_test_status == NODE_TEST_STATUS_QUEUED ||
         node_test_status == NODE_TEST_STATUS_RUNNING)
     {
@@ -1638,7 +1919,7 @@ bool site_action_node_test(const char *target_text)
 
     pending_node_test_target = target;
     node_test_status = NODE_TEST_STATUS_QUEUED;
-    pending_node_test_active = true;
+    atomic_store(&pending_node_test_active, true);
     printf("[SITE] Diagnostics request queued for %08lX\n",
            (unsigned long)target);
     return true;
@@ -2318,11 +2599,11 @@ static void service_node_test_completion(void)
 
 static void service_pending_node_test(void)
 {
-    if (!pending_node_test_active)
+    if (!atomic_load(&pending_node_test_active))
         return;
 
     uint32_t target = pending_node_test_target;
-    pending_node_test_active = false;
+    atomic_store(&pending_node_test_active, false);
     run_node_tests(target);
 }
 
@@ -2525,42 +2806,42 @@ static bool site_publish_snapshot_step(void)
  * a send never interrupts the receive loop. */
 static void service_pending_site_actions(void)
 {
-    if (pending_public_active)
+    if (atomic_load(&pending_public_active))
     {
         run_public_message();
-        pending_public_active = false;
+        atomic_store(&pending_public_active, false);
     }
 
-    if (pending_private_active)
+    if (atomic_load(&pending_private_active))
     {
         run_private_letter();
-        pending_private_active = false;
+        atomic_store(&pending_private_active, false);
     }
 
-    if (pending_bewitch_request_active)
+    if (atomic_load(&pending_bewitch_request_active))
     {
         run_bewitch_request();
-        pending_bewitch_request_active = false;
+        atomic_store(&pending_bewitch_request_active, false);
     }
 
-    if (pending_bewitch_command_active)
+    if (atomic_load(&pending_bewitch_command_active))
     {
         run_bewitch_command();
-        pending_bewitch_command_active = false;
+        atomic_store(&pending_bewitch_command_active, false);
     }
 
-    if (pending_keys_active)
+    if (atomic_load(&pending_keys_active))
     {
         run_keys_regenerate();
-        pending_keys_active = false;
+        atomic_store(&pending_keys_active, false);
     }
 
     /* Last: this is the longest operation and it blocks the receive loop for
      * as long as the join sequence takes. */
-    if (pending_reset_active)
+    if (atomic_load(&pending_reset_active))
     {
         run_node_reset();
-        pending_reset_active = false;
+        atomic_store(&pending_reset_active, false);
     }
 
     service_pending_node_test();
@@ -2961,8 +3242,17 @@ int main(void)
     now.dotw = 0;
     rtc_set_datetime(&now);
 
-    /* Faster random clock used to seed the RSA/DH number generator. */
-    rosc_setup();
+    /* SECURITY (Security_Audit finding 05): the ROSC is no longer used for
+     * key material - generate_random_seed() now draws from the hardware
+     * TRNG - so the oscillator is no longer biased for speed here.
+     * rosc_setup() remains available for experiments that want it. */
+
+#ifdef MESH_FTP_USING_DEFAULT_CREDENTIALS
+    printf("[CORE 0] WARNING: no ftp_credentials.h was found, so the FTP "
+           "connection is using the built-in placeholder credentials. Copy "
+           "Ethernet_FTP/ftp_credentials.h.example and fill in the real "
+           "values before deploying.\n");
+#endif
 
     for (uint output = OUTPUT_FIRST_PIN; output <= OUTPUT_LAST_PIN; ++output)
         gpio_init(output), gpio_set_dir(output, GPIO_OUT);
